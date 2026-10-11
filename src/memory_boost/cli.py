@@ -215,6 +215,21 @@ def cmd_drift(args):
         print(drift.format_report(report), end="")
 
 
+def cmd_board(args):
+    from memory_boost import board
+    if not core.wiki_dir().is_dir():
+        _fail(f"wiki directory {core.wiki_dir()} does not exist", fix="memory-boost init --example")
+    rows = board.sort_rows(board.compute_board(), args.sort)
+    if args.json:
+        _json_out(rows)
+    elif args.line:
+        print(board.format_line(rows))
+    elif args.plain or not sys.stdout.isatty():
+        print(board.format_plain(rows, args.limit), end="")
+    elif msg := board.run_tui(rows, args.sort, args.cmd):
+        print(msg)
+
+
 def cmd_mine(args):
     from memory_boost import mine
     roots = [Path(r).expanduser() for r in args.root] if args.root else mine.transcript_roots()
@@ -359,6 +374,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--project", default=None, help="only this project's findings, as bullet lines")
     _json_flag(s)
     s.set_defaults(func=cmd_drift)
+
+    s = sub.add_parser("board", help="every project ranked by focus, recency or priority (TUI)")
+    s.add_argument("--sort", choices=("focus", "recent", "priority"), default="focus")
+    s.add_argument("--plain", action="store_true", help="print a table instead of the TUI")
+    s.add_argument("--line", action="store_true", help="one line for a status bar")
+    s.add_argument("--limit", type=int, default=15, help="rows in --plain")
+    s.add_argument("--cmd", default="claude", help="command Enter runs in the project's repo")
+    _json_flag(s)
+    s.set_defaults(func=cmd_board)
 
     s = sub.add_parser("mine", help="digest of your local agent transcripts (aggregates only)")
     s.add_argument("--root", action="append", default=None,
