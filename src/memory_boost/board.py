@@ -138,16 +138,19 @@ def _age(days: int | None) -> str:
     return "—" if days is None else ("hoy" if days == 0 else f"{days}d")
 
 
+def _flags(r: dict) -> str:
+    return " ".join(x for x in (
+        f"⛔{r['blocked']}" if r["blocked"] else "",
+        f"⚠{len(r['findings'])}" if r["findings"] else "",
+        f"☐{len(r['pending'])}" if r["pending"] else "",
+        f"💤{r['stale_checkpoints']}" if r["stale_checkpoints"] else "") if x)
+
+
 def format_plain(rows: list[dict], limit: int = 15) -> str:
     out = [f"{'project':<24} {'score':>6} {'last':>5} {'streak':>6}  {'14d':<14}  flags"]
     for r in rows[:limit]:
-        flags = " ".join(x for x in (
-            f"⛔{r['blocked']}" if r["blocked"] else "",
-            f"⚠{len(r['findings'])}" if r["findings"] else "",
-            f"💤{r['stale_checkpoints']}" if r["stale_checkpoints"] else "",
-            f"☐{len(r['pending'])}" if r["pending"] else "") if x)
         out.append(f"{r['project'][:24]:<24} {r['score']:>6.1f} {_age(r['days']):>5} "
-                   f"{r['streak']:>5}d  {r['spark']:<14}  {flags}")
+                   f"{r['streak']:>5}d  {r['spark']:<14}  {_flags(r)}")
     return "\n".join(out) + "\n"
 
 
@@ -211,8 +214,8 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude") -> str |
 
     class Board(App):
         TITLE = "memory-boost board"
-        CSS = ("#list { width: 62%; } #detail { width: 38%; border-left: solid $primary; padding: 0 1; }"
-               " DataTable { height: 1fr; }")
+        CSS = ("#list { width: 42%; } #detail { width: 58%; border-left: thick $primary; padding: 1 3; }"
+               " DataTable { height: 1fr; } DataTable > .datatable--header { text-style: bold; }")
         BINDINGS = [Binding("f", "sort('focus')", "foco"), Binding("r", "sort('recent')", "recencia"),
                     Binding("p", "sort('priority')", "prioridad"),
                     Binding("enter", "launch", "abrir con " + cmd, priority=True),
@@ -225,14 +228,14 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude") -> str |
         def compose(self):
             yield Header()
             with Horizontal():
-                yield DataTable(id="list", cursor_type="row", zebra_stripes=True)
+                yield DataTable(id="list", cursor_type="row", zebra_stripes=True, cell_padding=2)
                 with VerticalScroll(id="detail"):
                     yield Markdown(id="md")
             yield Footer()
 
         def on_mount(self):
             t = self.query_one(DataTable)
-            t.add_columns("proyecto", "score", "última", "racha", f"{SPARK_DAYS}d", "⛔", "⚠", "☐", "💤")
+            t.add_columns("proyecto", "última", f"actividad {SPARK_DAYS}d", "alertas")
             self._fill()
 
         def _fill(self):
@@ -240,11 +243,9 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude") -> str |
             t.clear()
             for r in self.rows:
                 dim = r["days"] is None or r["days"] > 30
-                name = f"[dim]{r['project']}[/]" if dim else r["project"]
-                t.add_row(name, f"{r['score']:.1f}", _age(r["days"]), f"{r['streak']}d", r["spark"],
-                          str(r["blocked"] or ""), str(len(r["findings"]) or ""),
-                          str(len(r["pending"]) or ""), str(r["stale_checkpoints"] or ""),
-                          key=r["project"])
+                name = f"[dim]{r['project'][:22]}[/]" if dim else f"[b]{r['project'][:22]}[/]"
+                when = _age(r["days"]) + (f" · {r['streak']}d🔥" if r["streak"] > 1 and not dim else "")
+                t.add_row(name, when, r["spark"], _flags(r), height=2, key=r["project"])
             self.sub_title = f"orden: {self.sort_by}"
             self._show(0)
 
