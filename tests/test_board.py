@@ -50,6 +50,52 @@ def test_sorts_and_outputs_are_deterministic(home):
     assert "#" in board.detail_markdown(rows[0])
 
 
+def _v2(ts, **kw):
+    ev = {
+        "schema": board.SCHEMA_V2,
+        "ts": ts,
+        "agent": "mcp",
+        "project": "acme-api",
+        "action": "session",
+        "result": "ok",
+        "detail": "",
+        "date_local": ts[:10],
+    }
+    return ev | kw
+
+
+WAIT_ITEMS = [
+    {"id": "acme-api#1", "text": "wait client", "severity": 2, "owner": "cliente", "waiting_on": "org:acme"},
+    {"id": "acme-api#2", "text": "docs", "severity": 3, "owner": "arnau"},
+]
+
+
+def _write_events(path, events):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+
+def test_v2_closes_clear_pending_and_waiting_item(home):
+    first = _v2("2026-09-23T10:00:00Z", outcome="waiting", pending=WAIT_ITEMS)
+    later = _v2("2026-09-23T18:00:00Z", outcome="progress", closes=["acme-api#1"])
+    _write_events(core.events_dir() / "mcp" / "2026-09-23.jsonl", [first])
+    _write_events(home / "sessions" / "mcp" / "2026-09-24.jsonl", [later])
+    row = by_project(board.compute_board(today=TODAY))["acme-api"]
+    assert row["pending"] == ["docs"]
+    assert [it["id"] for it in row["pending_items"]] == ["acme-api#2"]
+    assert row["blocked"] == 0
+    assert row["urgency"] >= 0.5
+
+
+def test_v2_waiting_outcome_blocks_while_item_is_open(home):
+    first = _v2("2026-09-23T10:00:00Z", outcome="waiting", pending=WAIT_ITEMS)
+    _write_events(core.events_dir() / "mcp" / "2026-09-23.jsonl", [first])
+    row = by_project(board.compute_board(today=TODAY))["acme-api"]
+    assert row["blocked"] == 1
+    assert row["urgency"] >= 4 + 1
+    assert "[acme-api#1|s2] wait client" in board.detail_markdown(row)
+
+
 def test_launch_outside_herdr_returns_shell_line(monkeypatch):
     monkeypatch.delenv("HERDR_ENV", raising=False)
     assert board.launch({"project": "x", "repo": "/tmp"}) == "cd /tmp && claude"

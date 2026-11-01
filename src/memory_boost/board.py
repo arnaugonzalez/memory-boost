@@ -3,6 +3,7 @@
 focus    = (10 + 3*streak) * e^(-days/5) + 2*prod   — recent, sustained work
 urgency  = 4*blocked + 2*sev1 + sev2 + stale_open + 0.5*pending — what is on fire
 board    = focus * (1 + urgency/10)                  — urgency amplifies focus, never replaces it
+urgency reads v2 `outcome`/`severity` when events carry `schema: memory-boost/session@2`.
 
 A critical bug in a project you have not touched in two months scores below a minor
 one in the project you have worked on four days running. Pure stdlib; the TUI in
@@ -25,6 +26,9 @@ SPARK_DAYS = 14
 SPARK = " ▁▂▃▄▅▆▇█"
 REPO_RE = re.compile(r"^\*\*Repo[^*]*:\*\*\s*`((?:~|/)[^`]+)`", re.MULTILINE)
 PENDING_PREFIX = "- pending:"
+SCHEMA_V2 = "memory-boost/session@2"
+BLOCKING_OUTCOMES = frozenset({"blocked", "waiting"})
+ITEM_KEYS = ("id", "text", "severity", "owner", "waiting_on")
 
 
 def _date(s: str) -> dt.date:
@@ -56,6 +60,47 @@ def _repo(slug: str, page_text: str, aliases: dict) -> str | None:
     return next((str(root / n) for n in names if (root / n).is_dir()), None)
 
 
+def _v2_events() -> list[dict]:
+    """Schema v2 session events from events/ and sessions/, deduplicated, oldest first."""
+    paths = list(core.events_dir().glob("*/*.jsonl")) + list((core.home() / "sessions").glob("*/*.jsonl"))
+    seen: set[tuple] = set()
+    out: list[dict] = []
+    for p in paths:
+        if not p.is_file():
+            continue
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict) or ev.get("schema") != SCHEMA_V2:
+                continue
+            key = (ev.get("ts"), ev.get("agent"), ev.get("project"), ev.get("action"))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(ev)
+    return sorted(out, key=lambda ev: str(ev.get("ts") or ""))
+
+
+def _open_pending(events: list[dict]) -> dict[str, list[dict]]:
+    """Per project, the pending items no later event closed or dropped (closes/drops span projects)."""
+    created: dict[str, tuple[str, dict]] = {}
+    gone: set[str] = set()
+    for ev in events:
+        slug = core.norm_project(ev.get("project") or "")
+        for it in ev.get("pending") or []:
+            if isinstance(it, dict) and it.get("id"):
+                created[it["id"]] = (slug, it)
+        gone.update(ev.get("closes") or [])
+        gone.update(d["id"] for d in ev.get("drops") or [] if isinstance(d, dict) and d.get("id"))
+    out: dict[str, list[dict]] = {}
+    for iid, (slug, it) in created.items():
+        if iid not in gone:
+            out.setdefault(slug, []).append({k: it.get(k) for k in ITEM_KEYS})
+    return out
+
+
 def compute_board(today: str | None = None) -> list[dict]:
     today = today or core._today()
     w = core.wiki_dir()
@@ -73,6 +118,11 @@ def compute_board(today: str | None = None) -> list[dict]:
     findings = [f for f in drift.drift_report(today=today)["findings"]
                 if f.get("project") and f["kind"] not in ("project-silent", "checkpoint-open")]
     # silence is dormancy, not a fire; open checkpoints are scored from the checkpoints themselves
+    v2 = [ev for ev in _v2_events() if str(ev.get("date_local") or ev.get("ts") or "")[:10] <= today]
+    v2_open = _open_pending(v2)
+    v2_last: dict[str, dict] = {}
+    for ev in v2:
+        v2_last[core.norm_project(ev.get("project") or "")] = ev
 
     slugs = set(pages) | {e["project"] for e in entries} | {c["project"] for c in ckpts}
     rows = []
@@ -99,12 +149,20 @@ def compute_board(today: str | None = None) -> list[dict]:
             if pending:
                 pending = [x.strip() for x in pending[0].split(";") if x.strip()]
                 break
+        pending_items = v2_open.get(slug, [])
         # a blocked checkpoint is a fire only while recent; weeks later it is an abandoned run
         is_stale = [(t - _date(c["updated"])).days > drift.OPEN_CHECKPOINT_DAYS for c in my_ck]
         blocked = sum(c["status"] == "blocked" and not old for c, old in zip(my_ck, is_stale, strict=True))
         stale = sum(is_stale)
         sev1 = sum(f["severity"] == 1 for f in my_f)
         sev2 = sum(f["severity"] == 2 for f in my_f)
+        if slug in v2_last:
+            pending = [it["text"] for it in pending_items]
+            sev1 += sum(it["severity"] == 1 for it in pending_items)
+            sev2 += sum(it["severity"] == 2 for it in pending_items)
+            waiting = any(it["waiting_on"] for it in pending_items)
+            if v2_last[slug].get("outcome") in BLOCKING_OUTCOMES or waiting:
+                blocked += 1
         urgency = 4 * blocked + 2 * sev1 + sev2 + min(stale, 6) * 0.5 + 0.5 * len(pending)
 
         spark = [sum(e["date"] == (t - dt.timedelta(days=i)).isoformat() for e in mine)
@@ -115,7 +173,7 @@ def compute_board(today: str | None = None) -> list[dict]:
             "spark": _sparkline(spark), "focus": round(focus, 2), "urgency": urgency,
             "score": round(focus * (1 + urgency / 10), 2),
             "blocked": blocked, "stale_checkpoints": stale, "open_checkpoints": len(my_ck),
-            "pending": pending,
+            "pending": pending, "pending_items": pending_items,
             "checkpoints": [{k: c.get(k) for k in ("status", "updated", "task", "next", "session_id")}
                             for c in sorted(my_ck, key=lambda c: c["updated"], reverse=True)],
             "findings": [{k: f[k] for k in ("kind", "severity", "title", "detail")} for f in my_f],
@@ -178,7 +236,8 @@ def detail_markdown(r: dict) -> str:
             md.append(f"- … y {len(r['checkpoints']) - 6} más (💤 {r['stale_checkpoints']} abandonados >7d)")
     if r["pending"]:
         md.append("\n## Pendientes (última sesión)")
-        md += [f"- {p}" for p in r["pending"]]
+        md += ([f"- [{it['id']}|s{it['severity']}] {it['text']}" for it in r["pending_items"]]
+               if r["pending_items"] else [f"- {p}" for p in r["pending"]])
     if r["findings"]:
         md.append("\n## Drift")
         md += [f"- {'🔴' if f['severity'] == 1 else '🟡'} {f['title']}: {f['detail']}" for f in r["findings"]]
