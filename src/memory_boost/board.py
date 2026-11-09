@@ -19,6 +19,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import textwrap
 from pathlib import Path
 
 from memory_boost import core, drift
@@ -307,24 +308,45 @@ def pending_prompt(it: dict) -> str:
     return f"Arrancamos con este pendiente{ref}: {it['text']}"
 
 
-def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending: bool = False) -> str | None:
+def wrap_cell(text: str, width: int, lines: int = 3) -> str:
+    """Wrap to at most `lines` lines of `width`; the last one ends in … if text was cut."""
+    out = textwrap.wrap(text, max(width, 20)) or [""]
+    if len(out) > lines:
+        out = out[:lines]
+        out[-1] = out[-1][: max(width, 20) - 1].rstrip() + "…"
+    return "\n".join(out)
+
+
+def write_selection(items: list[dict], folder: Path | None = None) -> Path:
+    """The pending items picked for review, as the JSON `--review CMD` receives."""
+    folder = folder or Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "memory-board"
+    folder.mkdir(parents=True, exist_ok=True)
+    f = folder / f"review-{dt.datetime.now():%Y%m%d-%H%M%S}.json"
+    f.write_text(json.dumps([{k: it.get(k) for k in ("id", "project", "repo", "severity", "text")}
+                             for it in items], ensure_ascii=False, indent=1), encoding="utf-8")
+    return f
+
+
+def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending: bool = False,
+            review: str | None = None) -> str | None:
     try:
         from textual.app import App
         from textual.binding import Binding
         from textual.containers import Horizontal, Vertical, VerticalScroll
         from textual.screen import ModalScreen
-        from textual.widgets import DataTable, Footer, Header, Markdown, Static
+        from textual.widgets import DataTable, Footer, Header, Markdown, SelectionList, Static
     except ImportError as e:
         raise SystemExit("the board TUI needs textual: pip install 'memory-boost[board]' "
                          "(or use --plain / --json)") from e
 
     class Pending(ModalScreen):
         """Subventana: los pendientes prioritarios de todos los proyectos."""
-        CSS = ("Pending { align: center middle; } #box { width: 92%; height: 85%; border: thick $accent;"
+        CSS = ("Pending { align: center middle; } #box { width: 98%; height: 96%; border: thick $accent;"
                " background: $surface; padding: 0 1; } #ptitle { text-style: bold; padding: 0 1; }"
                " #ptable { height: 1fr; }")
         BINDINGS = [Binding("enter", "app.launch", "arrancar aquí"),
                     Binding("a", "toggle_all", "todos/3 por proyecto"),
+                    Binding("p,P", "review", "revisar con delega"),
                     Binding("m,M,escape", "dismiss", "volver"), Binding("q", "app.quit", "salir")]
 
         def __init__(self):
@@ -339,6 +361,9 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
 
         def on_mount(self):
             self.query_one(DataTable).add_columns("prio", "proyecto", "sev", "quién", "pendiente")
+            self.call_after_refresh(self._fill)
+
+        def on_resize(self):
             self._fill()
 
         def _fill(self):
@@ -349,7 +374,8 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
             for it in self.items:
                 sev = {1: "[b red]s1[/]", 2: "[yellow]s2[/]"}.get(it["severity"], "[dim]s3[/]")
                 who = f"⏳ {it['waiting_on']}" if it["waiting_on"] else (it["owner"] or "—")
-                t.add_row(f"{it['priority']:.1f}", f"[b]{it['project'][:18]}[/]", sev, who[:14], it["text"])
+                t.add_row(f"{it['priority']:.1f}", f"[b]{it['project'][:18]}[/]", sev, who[:14],
+                          wrap_cell(it["text"], self.size.width - 58), height=None)
             scope = "top 20 · máx. 3 por proyecto" if self.capped else "todos"
             self.query_one("#ptitle", Static).update(
                 f"Pendientes prioritarios ({scope}) — Enter abre {cmd} en ese proyecto con el pendiente")
@@ -362,6 +388,61 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
             if self.items:
                 it = self.items[self.query_one(DataTable).cursor_row]
                 self.app.exit(launch(it, cmd, pending_prompt(it)))
+
+        def action_review(self):
+            if not review:
+                self.notify("sin comando de revisión: arranca el panel con --review CMD", severity="warning")
+                return
+            self.app.push_screen(Review([it for it in self.items if it["id"]]))
+
+    class Review(ModalScreen):
+        """Elige qué pendientes revisar; Enter abre una sesión que lanza un delega por proyecto."""
+        CSS = ("Review { align: center middle; } #rbox { width: 98%; height: 96%; border: thick $warning;"
+               " background: $surface; padding: 0 1; } #rtitle { text-style: bold; padding: 0 1; }"
+               " #rlist { height: 1fr; } #rlist > .option-list--option { padding: 0 0 1 0; }")
+        BINDINGS = [Binding("enter", "app.launch", "revisar los marcados"),
+                    Binding("t", "toggle_every", "marcar/desmarcar todos"),
+                    Binding("escape,p,P", "dismiss", "volver"), Binding("q", "app.quit", "salir")]
+
+        def __init__(self, items: list[dict]):
+            super().__init__()
+            self.items = items
+
+        def compose(self):
+            with Vertical(id="rbox"):
+                yield Static(id="rtitle")
+                yield SelectionList(*[
+                    (f"[b]{it['project']}[/] · s{it['severity']} · {it['id']}\n{it['text']}", n, n < 5)
+                    for n, it in enumerate(self.items)], id="rlist")
+            yield Footer()
+
+        def on_mount(self):
+            self._title()
+
+        def on_selection_list_selected_changed(self, _ev):
+            self._title()
+
+        def _title(self):
+            sel = self.picked()
+            projs = sorted({it["project"] for it in sel})
+            self.query_one("#rtitle", Static).update(
+                f"Revisar {len(sel)} pendientes en {len(projs)} proyectos ({', '.join(projs) or '—'}) · "
+                "espacio marca · Enter abre la sesión que lanza un delega por proyecto")
+
+        def picked(self) -> list[dict]:
+            return [self.items[i] for i in self.query_one(SelectionList).selected]
+
+        def action_toggle_every(self):
+            self.query_one(SelectionList).toggle_all()
+
+        def action_start(self):
+            sel = self.picked()
+            if not sel:
+                self.notify("marca al menos uno (espacio)", severity="warning")
+                return
+            f = write_selection(sel)
+            msg = launch({"project": "triaje", "repo": None}, f"{review} {shlex.quote(str(f))}")
+            self.app.exit(f"{msg} · {len(sel)} pendientes → {f}")
 
     class Board(App):
         TITLE = "memory-boost board"
@@ -418,7 +499,7 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
             self._fill()
 
         def action_launch(self):
-            if isinstance(self.screen, Pending):  # app-level priority Enter fires before the modal's
+            if isinstance(self.screen, Pending | Review):  # app-level priority Enter fires before the modal's
                 self.screen.action_start()
             elif self.rows:
                 self.exit(launch(self.rows[self.query_one(DataTable).cursor_row], cmd))

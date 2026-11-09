@@ -132,3 +132,19 @@ def test_launch_passes_pending_as_quoted_prompt(monkeypatch):
     it = {"project": "x", "repo": "/tmp", "id": "x#1", "text": "it's urgent"}
     line = board.launch(it, prompt=board.pending_prompt(it))
     assert line == "cd /tmp && claude 'Arrancamos con este pendiente (x#1): it'\"'\"'s urgent'"
+
+
+def test_wrap_cell_caps_lines_with_ellipsis():
+    text = "palabra " * 40
+    out = board.wrap_cell(text, 30, lines=3)
+    assert out.count("\n") == 2 and out.endswith("…")
+    assert all(len(line) <= 30 for line in out.split("\n"))
+    assert board.wrap_cell("corto", 30) == "corto"
+    assert board.wrap_cell("", 30) == ""
+
+
+def test_write_selection_keeps_only_review_fields(tmp_path):
+    items = [{"id": "x#1", "project": "x", "repo": "/r", "severity": 1, "text": "t", "priority": 9.0}]
+    f = board.write_selection(items, tmp_path)
+    keep = {"id": "x#1", "project": "x", "repo": "/r", "severity": 1, "text": "t"}
+    assert json.loads(f.read_text()) == [keep]
