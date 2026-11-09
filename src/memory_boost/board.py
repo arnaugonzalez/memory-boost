@@ -32,6 +32,7 @@ PENDING_PREFIX = "- pending:"
 SCHEMA_V2 = "memory-boost/session@2"
 BLOCKING_OUTCOMES = frozenset({"blocked", "waiting"})
 ITEM_KEYS = ("id", "text", "severity", "owner", "waiting_on")
+ORIGIN_KEYS = ("created", "origin", "origin_agent")
 SEV_WEIGHT = {1: 9, 2: 3, 3: 1}
 WAITING_FACTOR = 0.3
 
@@ -94,15 +95,17 @@ def _open_pending(events: list[dict]) -> dict[str, list[dict]]:
     gone: set[str] = set()
     for ev in events:
         slug = core.norm_project(ev.get("project") or "")
+        origin = {"created": str(ev.get("date_local") or ev.get("ts") or "")[:10],
+                  "origin": ev.get("action") or "", "origin_agent": ev.get("agent") or ""}
         for it in ev.get("pending") or []:
             if isinstance(it, dict) and it.get("id"):
-                created[it["id"]] = (slug, it)
+                created[it["id"]] = (slug, {**it, **origin})
         gone.update(ev.get("closes") or [])
         gone.update(d["id"] for d in ev.get("drops") or [] if isinstance(d, dict) and d.get("id"))
     out: dict[str, list[dict]] = {}
     for iid, (slug, it) in created.items():
         if iid not in gone:
-            out.setdefault(slug, []).append({k: it.get(k) for k in ITEM_KEYS})
+            out.setdefault(slug, []).append({k: it.get(k) for k in (*ITEM_KEYS, *ORIGIN_KEYS)})
     return out
 
 
@@ -317,6 +320,28 @@ def wrap_cell(text: str, width: int, lines: int = 3) -> str:
     return "\n".join(out)
 
 
+def review_markdown(selected: list[dict], current: dict | None) -> str:
+    """Right pane of the review picker: the highlighted item in full, then what is marked, by project."""
+    md = []
+    if current:
+        c = current
+        md += [f"### {c['id']} · s{c['severity']} · prio {c['priority']}", "", c["text"], ""]
+        who = f"espera a **{c['waiting_on']}**" if c.get("waiting_on") else f"de **{c.get('owner') or '—'}**"
+        md.append(f"{who} · apuntado {current.get('created') or '—'}"
+                  + (f" por {current['origin_agent']}" if current.get("origin_agent") else ""))
+        if current.get("origin"):
+            md += ["", f"> sesión de origen: {current['origin']}"]
+        md.append("")
+    groups: dict[str, list[dict]] = {}
+    for it in selected:
+        groups.setdefault(it["project"], []).append(it)
+    md.append(f"## Marcados: {len(selected)} en {len(groups)} proyectos" if selected else "## Nada marcado")
+    for proj, its in groups.items():
+        md += ["", f"**{proj}** → 1 triador · {len(its)} pendiente{'s' if len(its) > 1 else ''}"]
+        md += [f"- s{it['severity']} {it['text'][:110]}{'…' if len(it['text']) > 110 else ''}" for it in its]
+    return "\n".join(md)
+
+
 def write_selection(items: list[dict], folder: Path | None = None) -> Path:
     """The pending items picked for review, as the JSON `--review CMD` receives."""
     folder = folder or Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "memory-board"
@@ -399,7 +424,8 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
         """Elige qué pendientes revisar; Enter abre una sesión que lanza un delega por proyecto."""
         CSS = ("Review { align: center middle; } #rbox { width: 98%; height: 96%; border: thick $warning;"
                " background: $surface; padding: 0 1; } #rtitle { text-style: bold; padding: 0 1; }"
-               " #rlist { height: 1fr; } #rlist > .option-list--option { padding: 0 0 1 0; }")
+               " #rlist { width: 55%; height: 1fr; } #rside { width: 45%; height: 1fr;"
+               " border-left: thick $primary; padding: 0 2; }")
         BINDINGS = [Binding("enter", "app.launch", "revisar los marcados"),
                     Binding("t", "toggle_every", "marcar/desmarcar todos"),
                     Binding("escape,p,P", "dismiss", "volver"), Binding("q", "app.quit", "salir")]
@@ -411,9 +437,12 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
         def compose(self):
             with Vertical(id="rbox"):
                 yield Static(id="rtitle")
-                yield SelectionList(*[
-                    (f"[b]{it['project']}[/] · s{it['severity']} · {it['id']}\n{it['text']}", n, n < 5)
-                    for n, it in enumerate(self.items)], id="rlist")
+                with Horizontal():
+                    yield SelectionList(*[
+                        (f"[b]{it['project']}[/] · s{it['severity']} · {it['id']}\n{it['text']}", n, n < 5)
+                        for n, it in enumerate(self.items)], id="rlist")
+                    with VerticalScroll(id="rside"):
+                        yield Markdown(id="rmd")
             yield Footer()
 
         def on_mount(self):
@@ -422,12 +451,18 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
         def on_selection_list_selected_changed(self, _ev):
             self._title()
 
+        def on_selection_list_selection_highlighted(self, _ev):
+            self._title()
+
         def _title(self):
             sel = self.picked()
             projs = sorted({it["project"] for it in sel})
             self.query_one("#rtitle", Static).update(
-                f"Revisar {len(sel)} pendientes en {len(projs)} proyectos ({', '.join(projs) or '—'}) · "
-                "espacio marca · Enter abre la sesión que lanza un delega por proyecto")
+                f"Revisar {len(sel)} pendientes en {len(projs)} proyectos · [b]espacio[/] marca/desmarca · "
+                "[b]t[/] todos · [b]Enter[/] abre la sesión que lanza un delega por proyecto")
+            hl = self.query_one(SelectionList).highlighted
+            self.query_one("#rmd", Markdown).update(review_markdown(
+                sel, self.items[hl] if hl is not None and self.items else None))
 
         def picked(self) -> list[dict]:
             return [self.items[i] for i in self.query_one(SelectionList).selected]
