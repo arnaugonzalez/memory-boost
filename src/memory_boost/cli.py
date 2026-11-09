@@ -220,13 +220,19 @@ def cmd_board(args):
     if not core.wiki_dir().is_dir():
         _fail(f"wiki directory {core.wiki_dir()} does not exist", fix="memory-boost init --example")
     rows = board.sort_rows(board.compute_board(), args.sort)
-    if args.json:
+    if args.pending and (args.json or args.plain or not sys.stdout.isatty()):
+        items = board.rank_pending(rows, limit=args.limit, per_project=args.per_project)
+        if args.json:
+            _json_out(items)
+        else:
+            print(board.format_pending(items), end="")
+    elif args.json:
         _json_out(rows)
     elif args.line:
         print(board.format_line(rows))
     elif args.plain or not sys.stdout.isatty():
         print(board.format_plain(rows, args.limit), end="")
-    elif msg := board.run_tui(rows, args.sort, args.cmd):
+    elif msg := board.run_tui(rows, args.sort, args.cmd, pending=args.pending):
         print(msg)
 
 
@@ -381,6 +387,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--line", action="store_true", help="one line for a status bar")
     s.add_argument("--limit", type=int, default=15, help="rows in --plain")
     s.add_argument("--cmd", default="claude", help="command Enter runs in the project's repo")
+    s.add_argument("--pending", action="store_true",
+                   help="open pending items of every project, ranked (TUI opens on that view)")
+    s.add_argument("--per-project", type=int, default=3,
+                   help="max items per project with --pending (0 = all)")
     _json_flag(s)
     s.set_defaults(func=cmd_board)
 

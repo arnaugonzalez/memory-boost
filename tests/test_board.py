@@ -99,3 +99,36 @@ def test_v2_waiting_outcome_blocks_while_item_is_open(home):
 def test_launch_outside_herdr_returns_shell_line(monkeypatch):
     monkeypatch.delenv("HERDR_ENV", raising=False)
     assert board.launch({"project": "x", "repo": "/tmp"}) == "cd /tmp && claude"
+
+
+def test_rank_pending_amplifies_focus_sinks_waiting_and_caps(home):
+    rows = [
+        {"project": "hot", "focus": 20.0, "repo": None, "days": 0, "pending": [], "pending_items": [
+            {"id": f"hot#{i}", "text": f"t{i}", "severity": 3, "owner": "user", "waiting_on": None}
+            for i in range(5)]},
+        {"project": "cold", "focus": 0.0, "repo": None, "days": 60, "pending": [], "pending_items": [
+            {"id": "cold#1", "text": "minor", "severity": 3, "owner": "user", "waiting_on": None},
+            {"id": "cold#2", "text": "fire", "severity": 1, "owner": "user", "waiting_on": None},
+            {"id": "cold#3", "text": "blocked", "severity": 1, "owner": "client",
+             "waiting_on": "org:x"}]},
+        {"project": "v1", "focus": 5.0, "repo": None, "days": 3, "pending": ["legacy text"],
+         "pending_items": []},
+    ]
+    items = board.rank_pending(rows, limit=0, per_project=3)
+    ids = [it["id"] or it["text"] for it in items]
+    assert ids[0] == "cold#2"
+    assert ids.index("hot#0") < ids.index("cold#1")
+    assert ids.index("cold#3") > ids.index("hot#0")
+    assert sum(it["project"] == "hot" for it in items) == 3
+    assert "legacy text" in ids
+    assert len(board.rank_pending(rows, limit=0, per_project=0)) == 9
+    assert board.rank_pending(rows, limit=2) == items[:2]
+    assert board.rank_pending([]) == []
+    assert "cold" in board.format_pending(items)
+
+
+def test_launch_passes_pending_as_quoted_prompt(monkeypatch):
+    monkeypatch.delenv("HERDR_ENV", raising=False)
+    it = {"project": "x", "repo": "/tmp", "id": "x#1", "text": "it's urgent"}
+    line = board.launch(it, prompt=board.pending_prompt(it))
+    assert line == "cd /tmp && claude 'Arrancamos con este pendiente (x#1): it'\"'\"'s urgent'"

@@ -3,6 +3,7 @@
 focus    = (10 + 3*streak) * e^(-days/5) + 2*prod   — recent, sustained work
 urgency  = 4*blocked + 2*sev1 + sev2 + stale_open + 0.5*pending — what is on fire
 board    = focus * (1 + urgency/10)                  — urgency amplifies focus, never replaces it
+pending  = sev_weight * (0.5 + focus/10), x0.3 if waiting — one cross-project to-do list
 urgency reads v2 `outcome`/`severity` when events carry `schema: memory-boost/session@2`.
 
 A critical bug in a project you have not touched in two months scores below a minor
@@ -15,6 +16,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -29,6 +31,8 @@ PENDING_PREFIX = "- pending:"
 SCHEMA_V2 = "memory-boost/session@2"
 BLOCKING_OUTCOMES = frozenset({"blocked", "waiting"})
 ITEM_KEYS = ("id", "text", "severity", "owner", "waiting_on")
+SEV_WEIGHT = {1: 9, 2: 3, 3: 1}
+WAITING_FACTOR = 0.3
 
 
 def _date(s: str) -> dt.date:
@@ -192,6 +196,41 @@ def sort_rows(rows: list[dict], by: str = "focus") -> list[dict]:
     return sorted(rows, key=lambda r: (-r["score"], r["project"]))
 
 
+def rank_pending(rows: list[dict], limit: int = 20, per_project: int = 3) -> list[dict]:
+    """Open pending items of every project in one list, highest priority first.
+    A minor item in the project you are on outranks a minor one in a dormant project;
+    an item waiting on someone else sinks (you cannot start it). per_project keeps one
+    busy project from filling the list; 0 disables the cap."""
+    items = []
+    for r in rows:
+        src = r["pending_items"] or [dict.fromkeys(ITEM_KEYS) | {"text": t, "severity": 3}
+                                     for t in r["pending"]]
+        for it in src:
+            sev = it.get("severity") if it.get("severity") in SEV_WEIGHT else 3
+            prio = SEV_WEIGHT[sev] * (0.5 + r["focus"] / 10) * (WAITING_FACTOR if it.get("waiting_on") else 1)
+            items.append({**it, "severity": sev, "project": r["project"], "repo": r["repo"],
+                          "days": r["days"], "priority": round(prio, 2)})
+    items.sort(key=lambda it: (-it["priority"], it["severity"], it["project"], it["id"] or ""))
+    out, seen = [], {}
+    for it in items:
+        if per_project and seen.get(it["project"], 0) >= per_project:
+            continue
+        seen[it["project"]] = seen.get(it["project"], 0) + 1
+        out.append(it)
+        if limit and len(out) >= limit:
+            break
+    return out
+
+
+def format_pending(items: list[dict]) -> str:
+    out = [f"{'#':>2} {'prio':>5} {'proyecto':<16} sev {'quién':<7} pendiente"]
+    for n, it in enumerate(items, 1):
+        who = ("⏳" + str(it["waiting_on"]))[:7] if it["waiting_on"] else (it["owner"] or "—")[:7]
+        out.append(f"{n:>2} {it['priority']:>5.1f} {it['project'][:16]:<16} "
+                   f"s{it['severity']}  {who:<7} {it['text']}")
+    return "\n".join(out) + "\n"
+
+
 def _age(days: int | None) -> str:
     return "—" if days is None else ("hoy" if days == 0 else f"{days}d")
 
@@ -247,10 +286,12 @@ def detail_markdown(r: dict) -> str:
     return "\n".join(md)
 
 
-def launch(r: dict, cmd: str = "claude") -> str:
-    """Open the project's repo in a new herdr tab running `cmd`; outside herdr,
-    return the shell line to run instead."""
+def launch(r: dict, cmd: str = "claude", prompt: str | None = None) -> str:
+    """Open the project's repo in a new herdr tab running `cmd` (with `prompt` as its
+    first message, if given); outside herdr, return the shell line to run instead."""
     cwd = r["repo"] or str(Path.home())
+    if prompt:
+        cmd = f"{cmd} {shlex.quote(prompt)}"
     herdr = shutil.which("herdr")
     if not (os.environ.get("HERDR_ENV") and herdr):
         return f"cd {cwd} && {cmd}"
@@ -261,15 +302,66 @@ def launch(r: dict, cmd: str = "claude") -> str:
     return f"herdr: {r['project']} → {cwd}"
 
 
-def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude") -> str | None:
+def pending_prompt(it: dict) -> str:
+    ref = f" ({it['id']})" if it["id"] else ""
+    return f"Arrancamos con este pendiente{ref}: {it['text']}"
+
+
+def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending: bool = False) -> str | None:
     try:
         from textual.app import App
         from textual.binding import Binding
-        from textual.containers import Horizontal, VerticalScroll
-        from textual.widgets import DataTable, Footer, Header, Markdown
+        from textual.containers import Horizontal, Vertical, VerticalScroll
+        from textual.screen import ModalScreen
+        from textual.widgets import DataTable, Footer, Header, Markdown, Static
     except ImportError as e:
         raise SystemExit("the board TUI needs textual: pip install 'memory-boost[board]' "
                          "(or use --plain / --json)") from e
+
+    class Pending(ModalScreen):
+        """Subventana: los pendientes prioritarios de todos los proyectos."""
+        CSS = ("Pending { align: center middle; } #box { width: 92%; height: 85%; border: thick $accent;"
+               " background: $surface; padding: 0 1; } #ptitle { text-style: bold; padding: 0 1; }"
+               " #ptable { height: 1fr; }")
+        BINDINGS = [Binding("enter", "app.launch", "arrancar aquí"),
+                    Binding("a", "toggle_all", "todos/3 por proyecto"),
+                    Binding("m,M,escape", "dismiss", "volver"), Binding("q", "app.quit", "salir")]
+
+        def __init__(self):
+            super().__init__()
+            self.capped = True
+
+        def compose(self):
+            with Vertical(id="box"):
+                yield Static(id="ptitle")
+                yield DataTable(id="ptable", cursor_type="row", zebra_stripes=True)
+            yield Footer()
+
+        def on_mount(self):
+            self.query_one(DataTable).add_columns("prio", "proyecto", "sev", "quién", "pendiente")
+            self._fill()
+
+        def _fill(self):
+            self.items = rank_pending(rows, limit=0 if not self.capped else 20,
+                                      per_project=3 if self.capped else 0)
+            t = self.query_one(DataTable)
+            t.clear()
+            for it in self.items:
+                sev = {1: "[b red]s1[/]", 2: "[yellow]s2[/]"}.get(it["severity"], "[dim]s3[/]")
+                who = f"⏳ {it['waiting_on']}" if it["waiting_on"] else (it["owner"] or "—")
+                t.add_row(f"{it['priority']:.1f}", f"[b]{it['project'][:18]}[/]", sev, who[:14], it["text"])
+            scope = "top 20 · máx. 3 por proyecto" if self.capped else "todos"
+            self.query_one("#ptitle", Static).update(
+                f"Pendientes prioritarios ({scope}) — Enter abre {cmd} en ese proyecto con el pendiente")
+
+        def action_toggle_all(self):
+            self.capped = not self.capped
+            self._fill()
+
+        def action_start(self):
+            if self.items:
+                it = self.items[self.query_one(DataTable).cursor_row]
+                self.app.exit(launch(it, cmd, pending_prompt(it)))
 
     class Board(App):
         TITLE = "memory-boost board"
@@ -277,6 +369,7 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude") -> str |
                " DataTable { height: 1fr; } DataTable > .datatable--header { text-style: bold; }")
         BINDINGS = [Binding("f", "sort('focus')", "foco"), Binding("r", "sort('recent')", "recencia"),
                     Binding("p", "sort('priority')", "prioridad"),
+                    Binding("m,M", "pending", "pendientes"),
                     Binding("enter", "launch", "abrir con " + cmd, priority=True),
                     Binding("q,escape", "quit", "salir")]
 
@@ -296,6 +389,11 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude") -> str |
             t = self.query_one(DataTable)
             t.add_columns("proyecto", "última", f"actividad {SPARK_DAYS}d", "alertas")
             self._fill()
+            if pending:
+                self.action_pending()
+
+        def action_pending(self):
+            self.push_screen(Pending())
 
         def _fill(self):
             t = self.query_one(DataTable)
@@ -320,7 +418,9 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude") -> str |
             self._fill()
 
         def action_launch(self):
-            if self.rows:
+            if isinstance(self.screen, Pending):  # app-level priority Enter fires before the modal's
+                self.screen.action_start()
+            elif self.rows:
                 self.exit(launch(self.rows[self.query_one(DataTable).cursor_row], cmd))
 
     return Board().run()
