@@ -232,7 +232,8 @@ def cmd_board(args):
         print(board.format_line(rows))
     elif args.plain or not sys.stdout.isatty():
         print(board.format_plain(rows, args.limit), end="")
-    elif msg := board.run_tui(rows, args.sort, args.cmd, pending=args.pending, review=args.review):
+    elif msg := board.run_tui(rows, args.sort, args.cmd, pending=args.pending, review=args.review,
+                                    execute=args.execute):
         print(msg)
 
 
@@ -391,6 +392,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="open pending items of every project, ranked (TUI opens on that view)")
     s.add_argument("--review", metavar="CMD",
                    help="P in the pending view runs CMD <selection.json> in a new herdr tab")
+    s.add_argument("--execute", metavar="CMD",
+                   help="E in the pending view runs CMD <selection.json> with the agent-owned items picked")
     s.add_argument("--per-project", type=int, default=3,
                    help="max items per project with --pending (0 = all)")
     _json_flag(s)

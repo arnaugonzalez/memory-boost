@@ -1,3 +1,4 @@
+import datetime as dt
 import json
 
 from memory_boost import board, core
@@ -148,3 +149,52 @@ def test_write_selection_keeps_only_review_fields(tmp_path):
     f = board.write_selection(items, tmp_path)
     keep = {"id": "x#1", "project": "x", "repo": "/r", "severity": 1, "text": "t"}
     assert json.loads(f.read_text()) == [keep]
+
+
+def _row(project, focus, items):
+    return {"project": project, "focus": focus, "repo": None, "days": 0, "pending": [],
+            "pending_items": items}
+
+
+def test_group_pending_splits_by_who_moves_next():
+    items = [
+        {"id": "a#1", "text": "mine", "severity": 2, "owner": "user", "waiting_on": None,
+         "created": "2026-11-08"},
+        {"id": "a#2", "text": "bot", "severity": 3, "owner": "agent", "waiting_on": None,
+         "created": "2026-11-08"},
+        {"id": "a#3", "text": "new wait", "severity": 2, "owner": "client", "waiting_on": "org:x",
+         "created": "2026-11-08"},
+        {"id": "a#4", "text": "old wait", "severity": 3, "owner": "third_party", "waiting_on": None,
+         "created": "2026-11-01"},
+    ]
+    g = board.group_pending([_row("a", 10.0, items)], today="2026-11-09")
+    assert [it["id"] for it in g["user"]] == ["a#1"]
+    assert [it["id"] for it in g["agent"]] == ["a#2"]
+    assert [(it["id"], it["age"]) for it in g["waiting"]] == [("a#4", 8), ("a#3", 1)]
+
+
+def test_session_for_prefers_agent_pane_inside_repo():
+    sessions = [{"cwd": "/r/x/sub", "tab_id": "t1", "agent": None, "status": None},
+                {"cwd": "/r/x", "tab_id": "t2", "agent": "claude", "status": "idle"},
+                {"cwd": "/r/xy", "tab_id": "t3", "agent": "claude", "status": "idle"}]
+    assert board.session_for("/r/x", sessions)["tab_id"] == "t2"
+    assert board.session_for("/r/x", sessions[:1])["tab_id"] == "t1"
+    assert board.session_for("/r/z", sessions) is None
+    assert board.session_for(None, sessions) is None
+
+
+def test_stale_checkpoints_closed_in_bulk(home):
+    core.save_checkpoint("acme-api", "s-old", "old run", status="blocked")
+    core.save_checkpoint("acme-api", "s-new", "fresh run")
+    later = (dt.date.today() + dt.timedelta(days=10)).isoformat()
+    stale = board.stale_checkpoints(today=later)
+    assert {c["session_id"] for c in stale} >= {"s-old", "s-new"}
+    assert board.close_checkpoints(stale) == len(stale)
+    assert board.stale_checkpoints(today=later) == []
+    assert core.load_checkpoint("acme-api", "s-old")["status"] == "done"
+
+
+def test_pending_flow_counts_today(home):
+    ev = _v2("2026-09-24T10:00:00Z", pending=WAIT_ITEMS, closes=["x#9"])
+    _write_events(core.events_dir() / "mcp" / "2026-09-24.jsonl", [ev])
+    assert board.pending_flow(today=TODAY) == {"created": 2, "closed": 1, "dropped": 0, "net": 1}

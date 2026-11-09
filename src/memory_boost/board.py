@@ -34,6 +34,10 @@ BLOCKING_OUTCOMES = frozenset({"blocked", "waiting"})
 ITEM_KEYS = ("id", "text", "severity", "owner", "waiting_on")
 ORIGIN_KEYS = ("created", "origin", "origin_agent")
 SEV_WEIGHT = {1: 9, 2: 3, 3: 1}
+WAITING_OWNERS = ("client", "third_party")
+BUCKETS = {"user": "Te toca a ti", "agent": "Lo puede hacer un agente", "waiting": "Esperando a otros"}
+BUCKET_LIMITS = {"user": 12, "agent": 8, "waiting": 0}
+DORMANT_DAYS = 30
 WAITING_FACTOR = 0.3
 
 
@@ -200,11 +204,20 @@ def sort_rows(rows: list[dict], by: str = "focus") -> list[dict]:
     return sorted(rows, key=lambda r: (-r["score"], r["project"]))
 
 
-def rank_pending(rows: list[dict], limit: int = 20, per_project: int = 3) -> list[dict]:
+def bucket(it: dict) -> str:
+    """Who moves it next: waiting (someone else), agent, or user (the default)."""
+    if it.get("waiting_on") or it.get("owner") in WAITING_OWNERS:
+        return "waiting"
+    return "agent" if it.get("owner") == "agent" else "user"
+
+
+def rank_pending(rows: list[dict], limit: int = 20, per_project: int = 3, only: str | None = None,
+                 today: str | None = None) -> list[dict]:
     """Open pending items of every project in one list, highest priority first.
     A minor item in the project you are on outranks a minor one in a dormant project;
     an item waiting on someone else sinks (you cannot start it). per_project keeps one
-    busy project from filling the list; 0 disables the cap."""
+    busy project from filling the list; 0 disables the cap. `only` keeps one bucket()."""
+    t = _date(today or core._today())
     items = []
     for r in rows:
         src = r["pending_items"] or [dict.fromkeys(ITEM_KEYS) | {"text": t, "severity": 3}
@@ -212,8 +225,13 @@ def rank_pending(rows: list[dict], limit: int = 20, per_project: int = 3) -> lis
         for it in src:
             sev = it.get("severity") if it.get("severity") in SEV_WEIGHT else 3
             prio = SEV_WEIGHT[sev] * (0.5 + r["focus"] / 10) * (WAITING_FACTOR if it.get("waiting_on") else 1)
+            b = bucket(it)
+            if only and b != only:
+                continue
+            created = it.get("created")
             items.append({**it, "severity": sev, "project": r["project"], "repo": r["repo"],
-                          "days": r["days"], "priority": round(prio, 2)})
+                          "days": r["days"], "priority": round(prio, 2), "bucket": b,
+                          "age": (t - _date(created)).days if created else None})
     items.sort(key=lambda it: (-it["priority"], it["severity"], it["project"], it["id"] or ""))
     out, seen = [], {}
     for it in items:
@@ -224,6 +242,68 @@ def rank_pending(rows: list[dict], limit: int = 20, per_project: int = 3) -> lis
         if limit and len(out) >= limit:
             break
     return out
+
+
+def group_pending(rows: list[dict], capped: bool = True, today: str | None = None) -> dict[str, list[dict]]:
+    """The pending view in three blocks. Waiting items go oldest first: they are for chasing."""
+    out = {}
+    for b in BUCKETS:
+        its = rank_pending(rows, limit=BUCKET_LIMITS[b] if capped else 0,
+                           per_project=3 if capped and b != "waiting" else 0, only=b, today=today)
+        if b == "waiting":
+            its.sort(key=lambda it: (-(it["age"] or 0), it["project"]))
+        out[b] = its
+    return out
+
+
+def pending_flow(today: str | None = None) -> dict[str, int]:
+    """Pending items created, closed and dropped today: is the list growing faster than it empties?"""
+    today = today or core._today()
+    flow = {"created": 0, "closed": 0, "dropped": 0}
+    for ev in _v2_events():
+        if str(ev.get("date_local") or ev.get("ts") or "")[:10] != today:
+            continue
+        flow["created"] += sum(1 for it in ev.get("pending") or [] if isinstance(it, dict) and it.get("id"))
+        flow["closed"] += len(ev.get("closes") or [])
+        flow["dropped"] += sum(1 for d in ev.get("drops") or [] if isinstance(d, dict))
+    flow["net"] = flow["created"] - flow["closed"] - flow["dropped"]
+    return flow
+
+
+def stale_checkpoints(today: str | None = None) -> list[dict]:
+    """Open checkpoints nobody touched in OPEN_CHECKPOINT_DAYS: abandoned runs, not work in progress."""
+    t = _date(today or core._today())
+    return [c for c in core.list_checkpoints(include_done=True)
+            if c.get("status") != "done" and (t - _date(c["updated"][:10])).days > drift.OPEN_CHECKPOINT_DAYS]
+
+
+def close_checkpoints(cks: list[dict]) -> int:
+    for c in cks:
+        core.save_checkpoint(c["project"], c["session_id"], c.get("task") or "(sin tarea)",
+                             agent=c.get("agent") or "agent", status="done",
+                             notes=[*(c.get("notes") or []), "cerrado en bloque desde el board: abandonado"])
+    return len(cks)
+
+
+def herdr_sessions() -> list[dict]:
+    """Open herdr panes ({cwd, tab_id, agent, status}); empty outside herdr or if herdr does not answer."""
+    herdr = shutil.which("herdr")
+    if not (os.environ.get("HERDR_ENV") and herdr):
+        return []
+    res = subprocess.run([herdr, "pane", "list"], capture_output=True, text=True)
+    if res.returncode:
+        return []
+    panes = json.loads(res.stdout)["result"]["panes"]
+    return [{"cwd": pn["cwd"], "tab_id": pn["tab_id"], "agent": pn.get("agent"),
+             "status": pn.get("agent_status")} for pn in panes if pn.get("cwd")]
+
+
+def session_for(repo: str | None, sessions: list[dict]) -> dict | None:
+    """The open pane working in `repo` (or below it); one running an agent wins."""
+    if not repo:
+        return None
+    hits = [x for x in sessions if x["cwd"] == repo or x["cwd"].startswith(repo.rstrip("/") + "/")]
+    return next((x for x in hits if x["agent"]), hits[0] if hits else None)
 
 
 def format_pending(items: list[dict]) -> str:
@@ -290,10 +370,15 @@ def detail_markdown(r: dict) -> str:
     return "\n".join(md)
 
 
-def launch(r: dict, cmd: str = "claude", prompt: str | None = None) -> str:
+def launch(r: dict, cmd: str = "claude", prompt: str | None = None,
+           sessions: list[dict] | None = None) -> str:
     """Open the project's repo in a new herdr tab running `cmd` (with `prompt` as its
-    first message, if given); outside herdr, return the shell line to run instead."""
+    first message, if given); outside herdr, return the shell line to run instead.
+    Without a prompt, a tab already working in the repo is focused instead of duplicated."""
     cwd = r["repo"] or str(Path.home())
+    if not prompt and (open_ := session_for(r.get("repo"), sessions or [])):
+        subprocess.run(["herdr", "tab", "focus", open_["tab_id"]], capture_output=True, text=True, check=True)
+        return f"herdr: {r['project']} ya estaba abierto → pestaña {open_['tab_id']}"
     if prompt:
         cmd = f"{cmd} {shlex.quote(prompt)}"
     herdr = shutil.which("herdr")
@@ -353,7 +438,7 @@ def write_selection(items: list[dict], folder: Path | None = None) -> Path:
 
 
 def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending: bool = False,
-            review: str | None = None) -> str | None:
+            review: str | None = None, execute: str | None = None) -> str | None:
     try:
         from textual.app import App
         from textual.binding import Binding
@@ -365,18 +450,20 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
                          "(or use --plain / --json)") from e
 
     class Pending(ModalScreen):
-        """Subventana: los pendientes prioritarios de todos los proyectos."""
+        """Subventana: pendientes en tres bloques (tuyos, de agente, esperando a otros)."""
         CSS = ("Pending { align: center middle; } #box { width: 98%; height: 96%; border: thick $accent;"
                " background: $surface; padding: 0 1; } #ptitle { text-style: bold; padding: 0 1; }"
                " #ptable { height: 1fr; }")
         BINDINGS = [Binding("enter", "app.launch", "arrancar aquí"),
-                    Binding("a", "toggle_all", "todos/3 por proyecto"),
-                    Binding("p,P", "review", "revisar con delega"),
+                    Binding("a", "toggle_all", "todos/recortado"),
+                    Binding("p,P", "review", "revisar (triaje)"),
+                    Binding("e,E", "execute", "ejecutar los de agente"),
                     Binding("m,M,escape", "dismiss", "volver"), Binding("q", "app.quit", "salir")]
 
         def __init__(self):
             super().__init__()
             self.capped = True
+            self.row_items: list[dict | None] = []
 
         def compose(self):
             with Vertical(id="box"):
@@ -386,53 +473,77 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
 
         def on_mount(self):
             self.query_one(DataTable).add_columns("prio", "proyecto", "sev", "quién", "pendiente")
+            self.flow = pending_flow()
             self.call_after_refresh(self._fill)
 
         def on_resize(self):
             self._fill()
 
         def _fill(self):
-            self.items = rank_pending(rows, limit=0 if not self.capped else 20,
-                                      per_project=3 if self.capped else 0)
+            self.groups = group_pending(self.app.all_rows, capped=self.capped)
             t = self.query_one(DataTable)
             t.clear()
-            for it in self.items:
-                sev = {1: "[b red]s1[/]", 2: "[yellow]s2[/]"}.get(it["severity"], "[dim]s3[/]")
-                who = f"⏳ {it['waiting_on']}" if it["waiting_on"] else (it["owner"] or "—")
-                t.add_row(f"{it['priority']:.1f}", f"[b]{it['project'][:18]}[/]", sev, who[:14],
-                          wrap_cell(it["text"], self.size.width - 58), height=None)
-            scope = "top 20 · máx. 3 por proyecto" if self.capped else "todos"
+            self.row_items = []
+            for b, label in BUCKETS.items():
+                its = self.groups[b]
+                t.add_row("", f"[b reverse] {label} [/]", "", f"[dim]{len(its)}[/]", "")
+                self.row_items.append(None)
+                for it in its:
+                    sev = {1: "[b red]s1[/]", 2: "[yellow]s2[/]"}.get(it["severity"], "[dim]s3[/]")
+                    who = (f"⏳ {it['waiting_on'] or it['owner']} · {it['age']}d" if b == "waiting"
+                           else (it["owner"] or "—"))
+                    t.add_row(f"{it['priority']:.1f}", f"[b]{it['project'][:18]}[/]", sev, who[:22],
+                              wrap_cell(it["text"], self.size.width - 66), height=None)
+                    self.row_items.append(it)
+            f = self.flow
+            scope = "recortado: máx. 3 por proyecto" if self.capped else "todos"
             self.query_one("#ptitle", Static).update(
-                f"Pendientes prioritarios ({scope}) — Enter abre {cmd} en ese proyecto con el pendiente")
+                f"Pendientes ({scope}) · hoy [green]+{f['created']}[/] creados, "
+                f"[b]−{f['closed'] + f['dropped']}[/]"
+                f" cerrados · neto {'[red]' if f['net'] > 0 else '[green]'}{f['net']:+d}[/]"
+                f" · Enter abre {cmd} con el pendiente")
+            if t.row_count > 1:
+                t.move_cursor(row=1)
+
+        def current(self) -> dict | None:
+            row = self.query_one(DataTable).cursor_row
+            return self.row_items[row] if 0 <= row < len(self.row_items) else None
 
         def action_toggle_all(self):
             self.capped = not self.capped
             self._fill()
 
         def action_start(self):
-            if self.items:
-                it = self.items[self.query_one(DataTable).cursor_row]
+            if it := self.current():
                 self.app.exit(launch(it, cmd, pending_prompt(it)))
 
-        def action_review(self):
-            if not review:
-                self.notify("sin comando de revisión: arranca el panel con --review CMD", severity="warning")
+        def _pick(self, items: list[dict], command: str | None, mode: str):
+            if not command:
+                self.notify(f"sin comando: arranca el panel con --{mode} CMD", severity="warning")
                 return
-            self.app.push_screen(Review([it for it in self.items if it["id"]]))
+            self.app.push_screen(Review([it for it in items if it["id"]], command, mode))
+
+        def action_review(self):
+            self._pick([it for its in self.groups.values() for it in its], review, "review")
+
+        def action_execute(self):
+            self._pick(self.groups["agent"], execute, "execute")
 
     class Review(ModalScreen):
-        """Elige qué pendientes revisar; Enter abre una sesión que lanza un delega por proyecto."""
+        """Elige pendientes; Enter pasa la selección a un comando (triaje o ejecución) en otra pestaña."""
         CSS = ("Review { align: center middle; } #rbox { width: 98%; height: 96%; border: thick $warning;"
                " background: $surface; padding: 0 1; } #rtitle { text-style: bold; padding: 0 1; }"
                " #rlist { width: 55%; height: 1fr; } #rside { width: 45%; height: 1fr;"
                " border-left: thick $primary; padding: 0 2; }")
-        BINDINGS = [Binding("enter", "app.launch", "revisar los marcados"),
+        BINDINGS = [Binding("enter", "app.launch", "lanzar los marcados"),
                     Binding("t", "toggle_every", "marcar/desmarcar todos"),
-                    Binding("escape,p,P", "dismiss", "volver"), Binding("q", "app.quit", "salir")]
+                    Binding("escape", "dismiss", "volver"), Binding("q", "app.quit", "salir")]
+        VERB = {"review": "abre la sesión que lanza un triador por proyecto",
+                "execute": "lanza delega pendientes --ejecuta (voto de 3 → ejecutor → juez)"}
 
-        def __init__(self, items: list[dict]):
+        def __init__(self, items: list[dict], command: str, mode: str):
             super().__init__()
-            self.items = items
+            self.items, self.command, self.mode = items, command, mode
 
         def compose(self):
             with Vertical(id="rbox"):
@@ -457,9 +568,10 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
         def _title(self):
             sel = self.picked()
             projs = sorted({it["project"] for it in sel})
+            what = "Revisar" if self.mode == "review" else "Ejecutar con agentes"
             self.query_one("#rtitle", Static).update(
-                f"Revisar {len(sel)} pendientes en {len(projs)} proyectos · [b]espacio[/] marca/desmarca · "
-                "[b]t[/] todos · [b]Enter[/] abre la sesión que lanza un delega por proyecto")
+                f"{what}: {len(sel)} pendientes en {len(projs)} proyectos · [b]espacio[/] marca/desmarca · "
+                f"[b]t[/] todos · [b]Enter[/] {self.VERB[self.mode]}")
             hl = self.query_one(SelectionList).highlighted
             self.query_one("#rmd", Markdown).update(review_markdown(
                 sel, self.items[hl] if hl is not None and self.items else None))
@@ -476,8 +588,37 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
                 self.notify("marca al menos uno (espacio)", severity="warning")
                 return
             f = write_selection(sel)
-            msg = launch({"project": "triaje", "repo": None}, f"{review} {shlex.quote(str(f))}")
+            msg = launch({"project": self.mode, "repo": None}, f"{self.command} {shlex.quote(str(f))}")
             self.app.exit(f"{msg} · {len(sel)} pendientes → {f}")
+
+    class ConfirmStale(ModalScreen):
+        """Confirma el cierre en bloque de los checkpoints abandonados."""
+        CSS = ("ConfirmStale { align: center middle; } #sbox { width: 90%; height: 85%; border: thick $error;"
+               " background: $surface; padding: 0 2; }")
+        BINDINGS = [Binding("y,s", "confirm", "sí, cerrarlos"), Binding("n,escape", "dismiss", "no")]
+
+        def __init__(self, cks: list[dict]):
+            super().__init__()
+            self.cks = cks
+
+        def compose(self):
+            groups: dict[str, list[dict]] = {}
+            for c in self.cks:
+                groups.setdefault(c["project"], []).append(c)
+            md = [f"## Cerrar {len(self.cks)} checkpoints sin moverse en más de "
+                  f"{drift.OPEN_CHECKPOINT_DAYS} días", "",
+                  "Quedan como `done` con una nota. **y** cierra · **n** no.", ""]
+            for proj, cs in sorted(groups.items()):
+                md.append(f"**{proj}** ({len(cs)})")
+                md += [f"- {c['updated'][:10]} · {c['status']} · {(c.get('task') or '')[:100]}" for c in cs]
+                md.append("")
+            with VerticalScroll(id="sbox"):
+                yield Markdown("\n".join(md))
+            yield Footer()
+
+        def action_confirm(self):
+            n = close_checkpoints(self.cks)
+            self.dismiss(n)
 
     class Board(App):
         TITLE = "memory-boost board"
@@ -486,12 +627,15 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
         BINDINGS = [Binding("f", "sort('focus')", "foco"), Binding("r", "sort('recent')", "recencia"),
                     Binding("p", "sort('priority')", "prioridad"),
                     Binding("m,M", "pending", "pendientes"),
+                    Binding("d", "toggle_dormant", "dormidos"),
+                    Binding("c", "stale", "cerrar checkpoints viejos"),
                     Binding("enter", "launch", "abrir con " + cmd, priority=True),
                     Binding("q,escape", "quit", "salir")]
 
         def __init__(self):
             super().__init__()
-            self.sort_by, self.rows, self.result = sort, sort_rows(rows, sort), None
+            self.sort_by, self.all_rows, self.show_dormant = sort, rows, False
+            self.sessions = herdr_sessions()
 
         def compose(self):
             yield Header()
@@ -504,6 +648,7 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
         def on_mount(self):
             t = self.query_one(DataTable)
             t.add_columns("proyecto", "última", f"actividad {SPARK_DAYS}d", "alertas")
+            self.stale = stale_checkpoints()
             self._fill()
             if pending:
                 self.action_pending()
@@ -512,14 +657,26 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
             self.push_screen(Pending())
 
         def _fill(self):
+            def dormant(r):
+                return r["days"] is None or r["days"] > DORMANT_DAYS
+            hidden = sum(map(dormant, self.all_rows))
+            shown = [r for r in self.all_rows if self.show_dormant or not dormant(r)]
+            self.rows = sort_rows(shown, self.sort_by)
             t = self.query_one(DataTable)
             t.clear()
             for r in self.rows:
-                dim = r["days"] is None or r["days"] > 30
-                name = f"[dim]{r['project'][:22]}[/]" if dim else f"[b]{r['project'][:22]}[/]"
+                dim = dormant(r)
+                live = session_for(r["repo"], self.sessions)
+                mark = ("▶ " if live and live["agent"] else "▷ ") if live else ""
+                name = f"[dim]{r['project'][:22]}[/]" if dim else f"[b]{mark}{r['project'][:22]}[/]"
                 when = _age(r["days"]) + (f" · {r['streak']}d🔥" if r["streak"] > 1 and not dim else "")
                 t.add_row(name, when, r["spark"], _flags(r), height=2, key=r["project"])
-            self.sub_title = f"orden: {self.sort_by}"
+            parts = [f"orden: {self.sort_by}",
+                     f"{hidden} dormidos {'visibles' if self.show_dormant else 'ocultos'} (d)",
+                     "▶ sesión abierta: Enter va a ella"]
+            if self.stale:
+                parts.append(f"c: cerrar {len(self.stale)} checkpoints abandonados")
+            self.sub_title = " · ".join(parts)
             self._show(0)
 
         def _show(self, i: int):
@@ -527,16 +684,34 @@ def run_tui(rows: list[dict], sort: str = "focus", cmd: str = "claude", pending:
                 self.query_one("#md", Markdown).update(detail_markdown(self.rows[i]))
 
         def on_data_table_row_highlighted(self, ev):
-            self._show(ev.cursor_row)
+            if ev.data_table.id == "list":
+                self._show(ev.cursor_row)
 
         def action_sort(self, by: str):
-            self.sort_by, self.rows = by, sort_rows(self.rows, by)
+            self.sort_by = by
             self._fill()
+
+        def action_toggle_dormant(self):
+            self.show_dormant = not self.show_dormant
+            self._fill()
+
+        def action_stale(self):
+            if not self.stale:
+                self.notify("no hay checkpoints abandonados")
+                return
+
+            def done(n):
+                if n:
+                    self.all_rows, self.stale = compute_board(), []
+                    self._fill()
+                    self.notify(f"{n} checkpoints cerrados")
+            self.push_screen(ConfirmStale(self.stale), done)
 
         def action_launch(self):
             if isinstance(self.screen, Pending | Review):  # app-level priority Enter fires before the modal's
                 self.screen.action_start()
-            elif self.rows:
-                self.exit(launch(self.rows[self.query_one(DataTable).cursor_row], cmd))
+            elif self.rows and not isinstance(self.screen, ConfirmStale):
+                r = self.rows[self.query_one(DataTable).cursor_row]
+                self.exit(launch(r, cmd, sessions=self.sessions))
 
     return Board().run()
