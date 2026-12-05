@@ -12,11 +12,12 @@ mcp._mcp_server.version = __version__
 
 
 @mcp.tool()
-def memory_brief(project: str | None = None, budget: int = 1200) -> str:
+def memory_brief(project: str | None = None, budget: int | None = None) -> str:
     """Cheap orientation (~1k tokens): wiki catalog, the project's stable context and
     its latest sessions. Call it at the start of a session in harnesses without a
     SessionStart hook, or to reload a project's context mid-session. `project` is a
-    project name or a directory path."""
+    project name or a directory path. Without `budget`, the project's budget from
+    `wiki/_schema.json` ("brief") or ~1200 characters."""
     return core.brief(project, budget=budget)["text"]
 
 

@@ -31,6 +31,7 @@ examples:
   memory-boost recall "retry jobs" --json     full-text search, machine-readable
   memory-boost lessons --project acme-api     lessons from *other* projects that apply here
   memory-boost page queue-in-postgres         print a page; exit 1 if it does not exist
+  memory-boost check --all                    validate every wiki page against wiki/_schema.json
   memory-boost serve --http --port 8765       MCP over streamable HTTP at http://127.0.0.1:8765/mcp
 
 exit codes: 0 ok · 1 not found / nothing to read · 2 usage or invalid input
@@ -89,8 +90,83 @@ def session_start_payload(event: dict) -> str | None:
     return text
 
 
+SCHEMA_REJECT = ("memory-boost: la página no cumple el esquema (wiki/_schema.json). "
+                 "Corrige y vuelve a escribir:")
+CHECK_SKIP_FILES = ("log.md", "log-archive.md", "index.md")
+
+
+def _checkable(path: Path, wiki: Path) -> bool:
+    """A wiki page `check` validates: .md, not log/index, not in staging/, no `_*` part."""
+    try:
+        parts = path.relative_to(wiki).parts
+    except ValueError:
+        return path.suffix == ".md"  # outside the wiki: the caller asked for it explicitly
+    if not parts or path.suffix != ".md" or parts[0] == "staging" or path.name in CHECK_SKIP_FILES:
+        return False
+    return not any(part.startswith("_") for part in parts)
+
+
+def check_paths(paths: list[Path], wiki: Path) -> tuple[list[str], int]:
+    """(errors, pages checked) for `paths` (files or directories) against the wiki schema."""
+    from memory_boost import schema
+    sch = schema.load_schema(wiki)
+    files: list[Path] = []
+    for p in paths:
+        if p.is_dir():
+            files += [f for f in sorted(p.rglob("*.md")) if _checkable(f, wiki)]
+        else:
+            files.append(p)
+    errors = [e for f in files for e in schema.check_page(f, sch, wiki)]
+    return errors, len(files)
+
+
+def cmd_check(args):
+    wiki = core.wiki_dir().resolve()
+    if args.all:
+        paths = [wiki]
+    elif args.paths:
+        paths = [Path(p).expanduser().resolve() for p in args.paths]
+    else:
+        raise ValueError("nothing to check: give page paths or --all")
+    errors, checked = check_paths(paths, wiki)
+    if args.json:
+        _json_out({"errors": errors, "checked": checked})
+    else:
+        for e in errors:
+            print(e)
+    if errors:
+        sys.exit(EXIT_NOT_FOUND)
+
+
+def post_write_errors(event: dict) -> list[str]:
+    """Schema errors of the page a Write/Edit just touched; [] if it is not a checkable wiki page."""
+    raw = (event.get("tool_input") or {}).get("file_path")
+    if not raw:
+        return []
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path(event.get("cwd") or Path.cwd()) / path
+    path, wiki = path.resolve(), core.wiki_dir().resolve()
+    if not path.is_relative_to(wiki) or not path.is_file() or not _checkable(path, wiki):
+        return []
+    return check_paths([path], wiki)[0]
+
+
 def cmd_hook(args):
     # A hook must never block or break the session: any failure -> no output, exit 0.
+    if args.event == "post-write":
+        try:
+            event = json.loads(sys.stdin.read() or "{}")
+            if not isinstance(event, dict):
+                raise ValueError("hook payload is not a JSON object")
+            errors = post_write_errors(event)
+        except Exception as e:  # noqa: BLE001 — our own bug must not block the agent's work
+            print(f"memory-boost hook post-write: aviso, no se pudo validar ({e})", file=sys.stderr)
+            return
+        if errors:
+            print("\n".join([SCHEMA_REJECT, *errors]), file=sys.stderr)
+            sys.exit(EXIT_USAGE)
+        return
     try:
         raw = sys.stdin.read()
         try:
@@ -343,7 +419,7 @@ def cmd_lesson(args):
     body = args.body if args.body != "-" else sys.stdin.read()
     p = lessons.save_lesson(args.name, args.title, args.applies_when.split(","), body,
                             learned_on=args.learned_on, cue=args.cue, evidence=args.evidence,
-                            confidence=args.confidence)
+                            confidence=args.confidence, scope=args.scope)
     print(f"lesson saved: {p}")
 
 
@@ -365,6 +441,26 @@ def cmd_reflect(args):
         _json_out(res)
     else:
         print(reflect.format_reflection(res), end="")
+
+
+def cmd_staging(args):
+    from memory_boost import staging
+    if args.action == "merge":
+        res = staging.merge(dry_run=args.dry_run)
+        if args.json:
+            _json_out(res)
+        else:
+            print(staging.format_merge(res), end="")
+        if res["rejected"] or res["conflicts"]:
+            sys.exit(EXIT_NOT_FOUND)
+        return
+    if args.dry_run:
+        raise ValueError("--dry-run only applies to 'staging merge'")
+    items = staging.list_pending()
+    if args.json:
+        _json_out(items)
+    else:
+        print(staging.format_list(items), end="")
 
 
 def cmd_serve(args):
@@ -404,11 +500,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_serve)
 
     s = sub.add_parser("hook", help="harness hook entry point (reads the event JSON on stdin)")
-    s.add_argument("event", choices=["session-start", "stop", "pre-compact"],
-                   help="stop/pre-compact write an automatic checkpoint from the transcript (no LLM)")
+    s.add_argument("event", choices=["session-start", "stop", "pre-compact", "post-write"],
+                   help="stop/pre-compact write an automatic checkpoint from the transcript (no LLM); "
+                        "post-write validates a written wiki page (exit 2 + errors on stderr)")
     s.add_argument("--format", choices=["claude", "text"], default="claude",
                    help="claude = hookSpecificOutput envelope; text = plain context")
     s.set_defaults(func=cmd_hook)
+
+    s = sub.add_parser("check", help="validate wiki pages against wiki/_schema.json (exit 1 on errors)")
+    s.add_argument("paths", nargs="*", metavar="PATH", help="page files or directories to validate")
+    s.add_argument("--all", action="store_true",
+                   help="the whole wiki (skips log.md, index.md, staging/ and _* files)")
+    s.add_argument("--json", action="store_true", help='{"errors": [...], "checked": N} (with version)')
+    s.set_defaults(func=cmd_check)
 
     s = sub.add_parser("brief", help="orientation for a project or directory (what the hook injects)")
     s.add_argument("--project", default=None, help="project slug; default: resolve from --cwd")
@@ -520,6 +624,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--evidence", default=None, help="the observed contrast it rests on")
     s.add_argument("--confidence", default=None, choices=("high", "medium", "low"),
                    help="only with --evidence")
+    s.add_argument("--scope", default="transferible",
+                   help="transferible | personal | cliente:<slug> (default: transferible)")
     s.set_defaults(func=cmd_lesson)
 
     s = sub.add_parser("friction", help="setup friction logged by sessions, grouped by cause")
@@ -536,6 +642,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--apply", action="store_true", help="write lesson drafts into wiki/concepts/")
     _json_flag(s)
     s.set_defaults(func=cmd_reflect)
+
+    s = sub.add_parser("staging", help="queue of non-interactive agents' pages (wiki/staging/<agent>/)")
+    s.add_argument("action", choices=("list", "merge"),
+                   help="list: pending pages; merge: validate and move them into the wiki")
+    s.add_argument("--dry-run", action="store_true", help="merge: report only, move/write nothing")
+    _json_flag(s)
+    s.set_defaults(func=cmd_staging)
 
     s = sub.add_parser("index", help="refresh the search index (automatic on recall)")
     s.add_argument("--rebuild", action="store_true", help="drop and rebuild from scratch")

@@ -2,6 +2,25 @@
 
 ## unreleased
 
+- Typed ontology in the wiki, not in the code: `wiki/_schema.json` declares the page types
+  (each with its `dir`, required fields and enums), a `scope` rule, relations between pages
+  (`aplica_a: [slug, …]` must name existing pages of the allowed types) and conditional rules.
+  Without the file, a minimal default schema applies: the four usual types, `title` required,
+  no `scope`, no relations.
+- `memory-boost check PATH… | --all [--json]`: pure validator (stdlib, no LLM), one line per
+  error `<page>: <field>: <problem> (expected: …)`, exit 1 on errors. `memory-boost hook
+  post-write` runs it as a PostToolUse hook on Write/Edit of a wiki page and returns the exact
+  errors on stderr with exit 2, so the agent fixes the page in the same turn. `memory_lesson`
+  validates too and undoes a rejected write.
+- Staging queue for non-interactive agents: with `MEMORY_BOOST_STAGING_AGENT=<agent>`, lessons go
+  to `wiki/staging/<agent>/`. `memory-boost staging list` shows the queue; `staging merge
+  [--dry-run]` validates each page as if it were already at its destination and moves it there
+  (occupied destination → `<slug>.md.conflict`, invalid → `<slug>.md.errors`, nothing is
+  overwritten). The brief shows how many pages are waiting.
+- Brief: the project's accepted decisions and open questions (`decisions/` with
+  `status: accepted`, `preguntas/` with `status: abierta`) are injected with a line asking the
+  agent to check its plan against them. A per-project `"brief": {"<project>": {"budget": N}}` in
+  `_schema.json` sets the budget when `memory_brief` gets none.
 - `drift` and recall freshness: an explicit `status:` on a decision now wins over
   superseded-sounding words in its prose ("ya no aplica", "desactualizada"), which raised
   false `decision-superseded-orphan` findings.

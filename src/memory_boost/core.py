@@ -94,6 +94,14 @@ STATUS_ALIASES = {"vigente": "current", "revisar": "review", "historico": "histo
 CURRENT_LOG_ENTRIES_PER_PROJECT = 3
 # Open pending items shown per project in brief() (the list is already severity-sorted).
 BRIEF_PENDING_ITEMS = 8
+# Accepted decisions and open questions of the project shown in brief().
+BRIEF_DECISIONS = 8
+BRIEF_QUESTIONS = 5
+# brief() without an explicit budget and without `_schema.json` "brief" config.
+BRIEF_BUDGET = 1200
+# Cross-project block (`"brief": {"<project>": {"cross": true}}` in _schema.json).
+BRIEF_CROSS = 10
+BRIEF_UNVERIFIED = 8
 # Log bullets that carry v2 pending ids ("[proj#n|sN]"): brief() takes those from the
 # open-pending fold instead, so a closed item does not reappear through the log.
 _PENDING_TAG_RE = re.compile(r"\[[a-z0-9-]+#\d+\|")
@@ -320,6 +328,21 @@ PAGE_DIRS = (("project", "projects"), ("decision", "decisions"),
              ("concept", "concepts"), ("context", "context"))
 
 
+def page_dirs(wiki: Path | None = None) -> tuple[tuple[str, str], ...]:
+    """(type, dir) pairs from `wiki/_schema.json`; PAGE_DIRS when there is no schema
+    (or it is unreadable: `memory-boost check` reports that, indexing must not stop)."""
+    w = wiki_dir() if wiki is None else Path(wiki)
+    if not (w / "_schema.json").exists():
+        return PAGE_DIRS
+    from memory_boost import schema  # schema imports core
+    try:
+        types = schema.load_schema(w).get("types", {})
+    except ValueError:
+        return PAGE_DIRS
+    return tuple((name, d["dir"]) for name, d in types.items() if isinstance(d, dict) and d.get("dir")) \
+        or PAGE_DIRS
+
+
 def _connect() -> sqlite3.Connection:
     p = index_path()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -330,7 +353,7 @@ def _connect() -> sqlite3.Connection:
 
 def _wiki_files() -> list[tuple[Path, str]]:
     w = wiki_dir()
-    out = [(p, kind) for kind, sub in PAGE_DIRS for p in sorted((w / sub).glob("*.md"))]
+    out = [(p, kind) for kind, sub in page_dirs(w) for p in sorted((w / sub).glob("*.md"))]
     out += [(w / n, "__log__") for n in ("log.md", "log-archive.md") if (w / n).exists()]
     return out
 
@@ -513,10 +536,148 @@ def truncate(text: str, cap: int, ref_hint: str) -> str:
     return "\n".join(out)
 
 
-def brief(cwd_or_project: str | None, budget: int = 1200) -> dict:
+def _fm_list(value: str | None) -> list[str]:
+    """'[a, b]' / 'a, b' / 'a' -> ['a', 'b'] (the flat frontmatter parser keeps lists as text)."""
+    v = (value or "").strip().strip("[]")
+    return [x.strip().strip("'\"") for x in v.split(",") if x.strip().strip("'\"")]
+
+
+def _project_pages(sub: str, project: str, status: str) -> list[tuple[str, dict]]:
+    """(slug, meta) of wiki/<sub>/*.md tied to `project` (field `project` or `aplica_a`)
+    with the given status, newest `created` first (slug breaks ties)."""
+    found = []
+    for p in sorted((wiki_dir() / sub).glob("*.md")):
+        if _is_history(p.stem):
+            continue
+        try:
+            meta, _ = parse_frontmatter(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        if (meta.get("status") or "").lower() != status:
+            continue
+        projects = {norm_project(x) for x in _fm_list(meta.get("project")) + _fm_list(meta.get("aplica_a"))}
+        if project in projects:
+            found.append((p.stem, meta))
+    found.sort(key=lambda sm: sm[0])
+    found.sort(key=lambda sm: sm[1].get("created") or "", reverse=True)
+    return found
+
+
+def _decision_lines(project: str) -> list[str]:
+    today, lines = _today(), []
+    for slug, meta in _project_pages("decisions", project, "accepted")[:BRIEF_DECISIONS]:
+        line = f"- [{meta.get('created') or '?'}] {_one_line(meta.get('title') or slug)}"
+        if rb := meta.get("review_by"):
+            line += f" (review_by {rb}{'; ⚠ vencida' if rb < today else ''})"
+        lines.append(line + f' → memory_page("{slug}")')
+    return lines
+
+
+def _question_lines(project: str) -> list[str]:
+    lines = []
+    for slug, meta in _project_pages("preguntas", project, "abierta")[:BRIEF_QUESTIONS]:
+        lines.append(f"- {_one_line(meta.get('title') or slug)} (decide: {meta.get('decide') or '?'}; "
+                     f"opciones: {len(_fm_list(meta.get('opciones')))}) → memory_page(\"{slug}\")")
+    return lines
+
+
+def _brief_config(project: str | None) -> dict:
+    """`"brief": {"<project>": {"budget": int, "cross": bool}}` from `_schema.json`;
+    {} without schema, without entry or with an unreadable schema."""
+    w = wiki_dir()
+    if not project or not (w / "_schema.json").exists():
+        return {}
+    from memory_boost import schema  # schema imports core
+    try:
+        cfg = (schema.load_schema(w).get("brief") or {}).get(project)
+    except (ValueError, AttributeError):
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+RESULT_DIRS = ("decision", "oferta")
+
+
+def _result_pages() -> list[tuple[str, dict]]:
+    """(slug, meta) of every decision/oferta page that has a `resultado`,
+    newest `created` first (slug breaks ties)."""
+    found = []
+    for kind, sub in page_dirs():
+        if kind not in RESULT_DIRS:
+            continue
+        for p in sorted((wiki_dir() / sub).glob("*.md")):
+            if _is_history(p.stem):
+                continue
+            try:
+                meta, _ = parse_frontmatter(p.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError):
+                continue
+            if (meta.get("resultado") or "").strip():
+                found.append((p.stem, meta))
+    found.sort(key=lambda sm: sm[0])
+    found.sort(key=lambda sm: sm[1].get("created") or "", reverse=True)
+    return found
+
+
+def _own_projects(meta: dict) -> set[str]:
+    return {norm_project(x) for x in _fm_list(meta.get("project"))}
+
+
+def _cross_lines(project: str, pages: list[tuple[str, dict]]) -> list[str]:
+    """Pages of other projects with a verified result (acertada/erronea) that may travel
+    here: scope transferible, or aplica_a/transferido_de naming the project. A page scoped
+    to a client (`cliente:<x>`) only shows in that client's project: no leaks between clients."""
+    try:
+        meta_p, _ = parse_frontmatter((wiki_dir() / "projects" / f"{project}.md").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        meta_p = {}
+    own_clients = {f"cliente:{project}"}
+    if (meta_p.get("scope") or "").strip().startswith("cliente:"):
+        own_clients.add(meta_p["scope"].strip())
+    lines = []
+    for slug, meta in pages:
+        resultado = (meta.get("resultado") or "").strip()
+        if resultado not in ("acertada", "erronea") or project in _own_projects(meta):
+            continue
+        scope = (meta.get("scope") or "").strip()
+        if scope.startswith("cliente:") and scope not in own_clients:
+            continue
+        linked = {norm_project(x) for x in _fm_list(meta.get("aplica_a")) + _fm_list(meta.get("transferido_de"))}
+        if scope != "transferible" and project not in linked:
+            continue
+        origin = ", ".join(sorted(_own_projects(meta))) or (meta.get("cliente") or "?").strip()
+        line = f"- [{origin}] {_one_line(meta.get('title') or slug)} — {resultado}"
+        if aprendizaje := (meta.get("aprendizaje") or "").strip():
+            line += f": {_one_line(aprendizaje)}"
+        lines.append(line + f' → memory_page("{slug}")')
+        if len(lines) >= BRIEF_CROSS:
+            break
+    return lines
+
+
+def _unverified_lines(project: str, pages: list[tuple[str, dict]]) -> list[str]:
+    lines = []
+    for slug, meta in pages:
+        if (meta.get("resultado") or "").strip() != "sin_verificar":
+            continue
+        if project not in _own_projects(meta) | {norm_project(x) for x in _fm_list(meta.get("aplica_a"))}:
+            continue
+        lines.append(f"- [{meta.get('created') or '?'}] {_one_line(meta.get('title') or slug)}"
+                     f' → memory_page("{slug}")')
+        if len(lines) >= BRIEF_UNVERIFIED:
+            break
+    return lines
+
+
+def brief(cwd_or_project: str | None, budget: int | None = None) -> dict:
     """Cheap, cwd-aware orientation (~budget chars): catalog + the project's
-    stable context + its latest log entries. Used by the hook and the MCP tool."""
+    stable context + its latest log entries. Used by the hook and the MCP tool.
+    Without an explicit budget, `_schema.json` "brief".<project>.budget or BRIEF_BUDGET."""
     project = resolve_project(cwd_or_project) if cwd_or_project else None
+    cfg = _brief_config(project)
+    if budget is None:
+        b = cfg.get("budget")
+        budget = b if isinstance(b, int) and not isinstance(b, bool) and b > 0 else BRIEF_BUDGET
     w = wiki_dir()
     blocks = [
         "## Memory\n"
@@ -534,6 +695,31 @@ def brief(cwd_or_project: str | None, budget: int = 1200) -> dict:
         top = next((c for c in chunks if c["ref"].endswith("#top")), None)
         if top and top["body"]:
             blocks.append(f"### {project} — context\n" + truncate(top["body"], budget * 3 // 12, top["ref"]))
+        dec_lines, q_lines = _decision_lines(project), _question_lines(project)
+        if dec_lines or q_lines:
+            # Both blocks share one budget slice; the instruction closes the last one.
+            cap = budget * 3 // 12
+            dec_cap = cap // 2 if q_lines else cap
+            if dec_lines:
+                blocks.append(f"### {project} — decisiones vigentes\n"
+                              + truncate("\n".join(dec_lines), dec_cap, "memory_recall"))
+            if q_lines:
+                blocks.append(f"### {project} — preguntas abiertas\n"
+                              + truncate("\n".join(q_lines), cap - (dec_cap if dec_lines else 0),
+                                         "memory_recall"))
+            blocks[-1] += ("\nAntes de proponer o ejecutar algo, contrástalo con estas decisiones y "
+                           "preguntas: si choca, dilo y cita la página; si responde una pregunta, "
+                           "propón cerrarla.")
+        if cfg.get("cross") is True:
+            pages = _result_pages()
+            if cross := _cross_lines(project, pages):
+                blocks.append("### De otros proyectos — decisiones y ofertas con resultado\n"
+                              + truncate("\n".join(cross), budget * 3 // 12, "memory_recall"))
+            if unverified := _unverified_lines(project, pages):
+                blocks.append("### Sin verificar\n"
+                              + truncate("\n".join(unverified), budget * 2 // 12, "memory_recall")
+                              + "\nEsto se probó pero no se verificó: no lo trates como hecho; "
+                                "si hoy se puede comprobar, propónlo.")
         recent = [e for e in valid if e["project"] == project][-CURRENT_LOG_ENTRIES_PER_PROJECT:]
         if recent:
             lines = []
@@ -578,6 +764,9 @@ def brief(cwd_or_project: str | None, budget: int = 1200) -> dict:
             blocks.append(f"### {project} — drift\n" + "\n".join(lines))
         if found := lessons.lessons_for(project):
             blocks.append("### Lessons from other projects\n" + "\n".join(lessons.format_lessons(found)))
+    from memory_boost import staging
+    if n_staged := len(staging.pending_files(w)):
+        blocks.append(f"### staging — {n_staged} pendientes (memory-boost staging list)")
     if probs:
         blocks.append(f"### log.md — {len(probs)} unparseable headers\n" + "\n".join(probs))
     return {"text": "\n\n".join(blocks), "project": project, "pending_open": pending_open}
@@ -1121,7 +1310,7 @@ def shelf(text: str, page: str = "concepts/idea-shelf", project: str | None = No
 def page_path(name: str) -> tuple[str, Path] | None:
     """(kind, path) of the wiki page called `name`, or None if no section has it."""
     slug = safe_slug(name, "page name")
-    for kind, sub in PAGE_DIRS:
+    for kind, sub in page_dirs():
         p = wiki_dir() / sub / f"{slug}.md"
         if p.exists():
             return kind, p

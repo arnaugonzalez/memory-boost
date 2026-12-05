@@ -252,3 +252,149 @@ def test_status_aliases_cover_common_adr_values():
     for raw, want in [("accepted", "current"), ("Active", "current"), ("proposed", "review"),
                       ("vigente", "current"), ("superseded", "superseded"), ("weird", None)]:
         assert core._status({"status": raw}) == want
+
+
+def _decision(home, slug, status, created="2026-09-01", review_by="2027-01-01", project="acme-api"):
+    (home / "wiki/decisions" / f"{slug}.md").write_text(
+        f"---\ntitle: {slug} title\ncreated: {created}\ntype: decision\nscope: personal\n"
+        f"status: {status}\nreview_by: {review_by}\nproject: {project}\n---\n# {slug}\n\nBody.\n")
+
+
+def _pregunta(home, slug, status="abierta", project="acme-api"):
+    d = home / "wiki/preguntas"
+    d.mkdir(exist_ok=True)
+    (d / f"{slug}.md").write_text(
+        f"---\ntitle: ¿{slug}?\ncreated: 2026-09-02\ntype: pregunta\nscope: personal\n"
+        f"project: {project}\nstatus: {status}\ndecide: user\nopciones: [a, b, c]\n---\n# {slug}\n")
+
+
+INSTRUCTION = "Antes de proponer o ejecutar algo, contrástalo con estas decisiones y preguntas"
+
+
+def test_brief_shows_accepted_decisions_only(home):
+    _decision(home, "use-uv", "accepted")
+    _decision(home, "use-pip", "rejected")
+    text = core.brief("acme-api")["text"]
+    assert "### acme-api — decisiones vigentes" in text
+    assert '- [2026-09-01] use-uv title (review_by 2027-01-01) → memory_page("use-uv")' in text
+    assert "use-pip title" not in text
+
+
+def test_brief_decision_via_aplica_a_and_order(home):
+    _decision(home, "older", "accepted", created="2026-01-01")
+    _decision(home, "newer", "accepted", created="2026-05-01", project="otro")
+    p = home / "wiki/decisions/newer.md"
+    p.write_text(p.read_text().replace("project: otro", "project: otro\naplica_a: [otro, acme-api]"))
+    text = core.brief("acme-api")["text"]
+    assert text.index("newer title") < text.index("older title")
+
+
+def test_brief_marks_overdue_review_by(home):
+    _decision(home, "stale", "accepted", review_by="2026-01-01")  # today pinned to 2026-09-24
+    assert "(review_by 2026-01-01; ⚠ vencida)" in core.brief("acme-api")["text"]
+
+
+def test_brief_shows_open_questions_with_instruction(home):
+    _pregunta(home, "monorepo")
+    _pregunta(home, "cerrada", status="respondida")
+    text = core.brief("acme-api")["text"]
+    assert "### acme-api — preguntas abiertas" in text
+    assert '- ¿monorepo? (decide: user; opciones: 3) → memory_page("monorepo")' in text
+    assert "¿cerrada?" not in text
+    assert INSTRUCTION in text and "propón cerrarla." in text
+
+
+def test_brief_without_decisions_or_questions_has_no_blocks(home):
+    _decision(home, "other-proj", "accepted", project="pixel-notes")
+    text = core.brief("acme-api")["text"]
+    assert "decisiones vigentes" not in text
+    assert "preguntas abiertas" not in text
+    assert INSTRUCTION not in text
+
+
+def test_brief_decisions_are_deterministic(home):
+    for i in range(10):
+        _decision(home, f"d{i}", "accepted", created="2026-09-01")
+    _pregunta(home, "q1")
+    a, b = core.brief("acme-api")["text"], core.brief("acme-api")["text"]
+    assert a == b
+    assert sum(1 for line in a.splitlines() if "→ memory_page(\"d" in line) <= core.BRIEF_DECISIONS
+
+
+# --- brief config from _schema.json: per-project budget and cross-project results ----------
+
+def _schema_with_brief(home, brief_cfg):
+    s = {"version": 1, "scope": {"required": False},
+         "types": {"project": {"dir": "projects", "required": ["title"]},
+                   "decision": {"dir": "decisions", "required": ["title"]},
+                   "concept": {"dir": "concepts", "required": ["title"]},
+                   "context": {"dir": "context", "required": ["title"]},
+                   "oferta": {"dir": "ofertas", "required": ["title"]}},
+         "relations": {}, "rules": [], "brief": brief_cfg}
+    (home / "wiki/_schema.json").write_text(json.dumps(s), encoding="utf-8")
+
+
+def _result_page(home, sub, slug, *, project="pixel-notes", scope="transferible", resultado="erronea",
+                 created="2026-09-01", extra=""):
+    d = home / "wiki" / sub
+    d.mkdir(exist_ok=True)
+    proj = f"project: {project}\n" if project else ""
+    (d / f"{slug}.md").write_text(
+        f"---\ntitle: {slug} title\ncreated: {created}\nscope: {scope}\nstatus: accepted\n{proj}"
+        f"resultado: {resultado}\naprendizaje: aprendido {slug}\nevidencia: algo\n{extra}---\n# {slug}\n")
+
+
+CROSS = "### De otros proyectos — decisiones y ofertas con resultado"
+
+
+def test_brief_uses_project_budget_unless_explicit(home):
+    for i in range(40):
+        _decision(home, f"decision-con-nombre-largo-{i:02d}", "accepted")
+    small = core.brief("acme-api")["text"]
+    _schema_with_brief(home, {"acme-api": {"budget": 6000}})
+    big = core.brief("acme-api")["text"]
+    assert len(big) > len(small)
+    assert core.brief("acme-api", budget=1200)["text"] == small
+    assert core.brief("pixel-notes")["text"] == core.brief("pixel-notes", budget=1200)["text"]
+
+
+def test_brief_cross_block_toggles(home):
+    _result_page(home, "decisions", "mal-cache", created="2026-08-01")
+    _result_page(home, "decisions", "bien-cola", resultado="acertada", created="2026-09-01")
+    _result_page(home, "decisions", "propia", project="acme-api", resultado="sin_verificar")
+    _schema_with_brief(home, {"acme-api": {"cross": False}})
+    text = core.brief("acme-api")["text"]
+    assert CROSS not in text and "### Sin verificar" not in text
+    _schema_with_brief(home, {"acme-api": {"cross": True}})
+    text = core.brief("acme-api")["text"]
+    assert CROSS in text
+    assert ('- [pixel-notes] mal-cache title — erronea: aprendido mal-cache → memory_page("mal-cache")'
+            in text)
+    assert text.index("bien-cola title") < text.index("mal-cache title")
+    assert "### Sin verificar\n- [2026-09-01] propia title" in text
+    assert "Esto se probó pero no se verificó: no lo trates como hecho" in text
+    assert "propia title — " not in text  # own pages are not "from other projects"
+
+
+def test_brief_cross_skips_other_clients_and_unlinked_pages(home):
+    _schema_with_brief(home, {"acme-api": {"cross": True}})
+    _result_page(home, "ofertas", "oferta-otro", project=None, scope="cliente:otro",
+                 extra="cliente: otro\naplica_a: [acme-api]\n")
+    _result_page(home, "decisions", "personal-sin-enlace", scope="personal")
+    _result_page(home, "decisions", "personal-enlazada", scope="personal", extra="aplica_a: [acme-api]\n")
+    _result_page(home, "decisions", "pendiente", resultado="pendiente")
+    text = core.brief("acme-api")["text"]
+    assert "oferta-otro title" not in text
+    assert "personal-sin-enlace title" not in text
+    assert "pendiente title" not in text
+    assert "- [pixel-notes] personal-enlazada title — erronea" in text
+
+
+def test_brief_cross_is_deterministic_and_capped(home):
+    _schema_with_brief(home, {"acme-api": {"cross": True, "budget": 20000}})
+    for i in range(15):
+        _result_page(home, "decisions", f"r{i:02d}", created="2026-09-01")
+    a, b = core.brief("acme-api")["text"], core.brief("acme-api")["text"]
+    assert a == b
+    block = a.split(CROSS)[1].split("\n\n")[0]
+    assert sum(1 for line in block.splitlines() if line.startswith("- [")) == core.BRIEF_CROSS

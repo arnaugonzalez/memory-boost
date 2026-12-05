@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from memory_boost import core, lessons
@@ -54,3 +56,25 @@ def test_brief_injects_drift_and_lessons(home):
     assert "### Lessons from other projects\n- Make background jobs idempotent" in text
     other = core.brief("pixel-notes")["text"]
     assert "decision-expired: pin-postgres-15" not in other and "- project-no-decisions: pixel-notes" in other
+
+
+def test_save_lesson_defaults_to_transferible_scope(home):
+    p = lessons.save_lesson("pool-size", "t", ["postgres"], "b")
+    assert core.parse_frontmatter(p.read_text())[0]["scope"] == "transferible"
+    p = lessons.save_lesson("pool-size", "t", ["postgres"], "b", scope="personal")
+    assert core.parse_frontmatter(p.read_text())[0]["scope"] == "personal"
+
+
+def test_save_lesson_rejected_by_schema_is_not_left_behind(home):
+    wiki = core.wiki_dir()
+    (wiki / "_schema.json").write_text(json.dumps({
+        "version": 1, "scope": {"required": True, "pattern": "^(transferible|personal)$"},
+        "types": {"concept": {"dir": "concepts", "required": ["title", "created", "scope"]}}}))
+    with pytest.raises(ValueError, match="scope: 'cliente:acme' no es válido"):
+        lessons.save_lesson("new-one", "t", ["postgres"], "b", scope="cliente:acme")
+    assert not (wiki / "concepts" / "new-one.md").exists()
+    old = (wiki / "concepts" / "money-as-integer-cents.md").read_text()
+    with pytest.raises(ValueError):
+        lessons.save_lesson("money-as-integer-cents", "t", ["postgres"], "b", scope="")
+    assert (wiki / "concepts" / "money-as-integer-cents.md").read_text() == old
+    assert lessons.save_lesson("ok", "t", ["postgres"], "b").exists()

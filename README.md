@@ -242,6 +242,46 @@ v1 readers ignore the extra keys.
 `date_local` is set by the server from `MEMORY_BOOST_TZ` (an IANA zone such as `Europe/Madrid`; UTC by default).
 Events written before v2 have no pending ids, so `memory-boost pending [--project]` (and `closes`) cannot see them.
 
+## Schema
+
+Page types live in the wiki, in `wiki/_schema.json`. Without it, a minimal default applies (the
+`project`, `decision`, `concept` and `context` types, only `title` required). Format:
+
+```json
+{
+  "version": 1,
+  "scope": {"required": true, "pattern": "^(transferible|personal|cliente:[a-z0-9][a-z0-9-]*)$"},
+  "types": {
+    "decision": {"dir": "decisions", "required": ["title", "created", "type", "scope", "status", "project"],
+                 "enums": {"status": ["proposed", "accepted", "rejected", "superseded"]}},
+    "pregunta": {"dir": "preguntas", "required": ["title", "type", "scope", "project", "status"],
+                 "enums": {"status": ["abierta", "respondida", "descartada"]}}
+  },
+  "relations": {"aplica_a": {"to": ["project", "cliente"]}},
+  "rules": [{"if": {"scope": "transferible"}, "forbid": ["cliente"], "msg": "why it is wrong"}]
+}
+```
+
+- `types`: each type has a `dir` under the wiki, `required` frontmatter fields and `enums`.
+- `relations`: a frontmatter list (`aplica_a: [acme-api, acme]`) whose values must be slugs of
+  existing pages with a `type` in `to`.
+- `rules`: when the `if` fields match, the `forbid` fields must be absent and the `require`
+  fields present; `msg` is shown with the error.
+
+`memory-boost check --all` (or `check PATH…`) prints one line per error and exits 1. To reject a
+bad page the moment an agent writes it, add a PostToolUse hook: it exits 2 with the exact errors
+on stderr, which Claude Code hands back to the agent.
+
+```json
+{ "hooks": {
+  "PostToolUse": [ { "matcher": "Write|Edit",
+                     "hooks": [ { "type": "command", "command": "memory-boost hook post-write" } ] } ]
+} }
+```
+
+Agents that run unattended write to `wiki/staging/<agent>/` instead (`MEMORY_BOOST_STAGING_AGENT`);
+`memory-boost staging merge` validates those pages and moves the valid ones into place.
+
 ## Semantic recall (optional)
 
 Off by default: `memory_recall` is full-text only and the base install stays one dependency.
