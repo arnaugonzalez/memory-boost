@@ -115,6 +115,13 @@ def _find_page(slug: str, allowed: list[str], schema: dict, wiki: Path) -> str |
     return None
 
 
+def _breaks_yaml(value: str) -> bool:
+    """A plain YAML scalar can't hold ': ' or ' #'; quoted values and flow lists are fine."""
+    if not value or value[0] in "\"'[{":
+        return False
+    return ": " in value or value.endswith(":") or " #" in value
+
+
 def check_page(path: Path, schema: dict, wiki: Path) -> list[str]:
     """Errores de la página `path` según `schema`; lista vacía si es válida."""
     path, wiki = Path(path), Path(wiki)
@@ -168,6 +175,9 @@ def check_page(path: Path, schema: dict, wiki: Path) -> list[str]:
                 errors.append(err(current, f"el valor lleva pegada la clave '{g.group(1)}:'",
                                   f"una clave por línea: salto de línea antes de '{g.group(1)}:'"))
                 break
+        if _breaks_yaml(value.strip()):
+            errors.append(err(current, "valor sin comillas con ': ' o ' #' (rompe a los lectores YAML: jarnaul, bridge)",
+                              'el valor entre comillas dobles: clave: "…"'))
 
     meta, _ = core.parse_frontmatter("---\n" + "\n".join(fm) + "\n---\n")
     meta = {k: v for k, v in meta.items() if _KEY_LINE.match(f"{k}: ")}

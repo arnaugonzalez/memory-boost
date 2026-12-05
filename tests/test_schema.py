@@ -298,3 +298,14 @@ def test_result_rule_is_not_duplicated(wiki):
     results_wiki(wiki)
     rules = schema.load_schema(wiki)["rules"]
     assert sum(1 for r in rules if r.get("require") == ["evidencia"]) == 1
+
+
+def test_unquoted_colon_value_breaks_yaml(tmp_path):
+    wiki = tmp_path / "wiki"
+    (wiki / "decisions").mkdir(parents=True)
+    page = wiki / "decisions" / "x.md"
+    page.write_text("---\ntitle: Precio: 990 €\ncreated: 2026-12-05\n---\n# x\n", encoding="utf-8")
+    errors = schema.check_page(page, schema.load_schema(wiki), wiki)
+    assert any("rompe a los lectores YAML" in e and "title" in e for e in errors)
+    page.write_text('---\ntitle: "Precio: 990 €"\ncreated: 2026-12-05\ntags: [a, b]\n---\n# x\n', encoding="utf-8")
+    assert not any("YAML" in e for e in schema.check_page(page, schema.load_schema(wiki), wiki))

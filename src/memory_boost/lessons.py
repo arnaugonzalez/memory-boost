@@ -12,6 +12,8 @@ shown as unproven and drift reports it: an invented attribution misleads every l
 project that reads it."""
 from __future__ import annotations
 
+import json
+
 from pathlib import Path
 
 from memory_boost import core, schema
@@ -74,6 +76,11 @@ def format_lessons(lessons: list[dict]) -> list[str]:
             for lesson in lessons]
 
 
+def _scalar(value: str) -> str:
+    """Quote a frontmatter value when a YAML reader would misread it (': ', ' #')."""
+    return json.dumps(value, ensure_ascii=False) if schema._breaks_yaml(value) else value
+
+
 def save_lesson(name: str, title: str, applies_when: list[str], body: str,
                 learned_on: str | None = None, cue: str | None = None,
                 evidence: str | None = None, confidence: str | None = None,
@@ -95,7 +102,7 @@ def save_lesson(name: str, title: str, applies_when: list[str], body: str,
     agent = staging.staging_agent()
     p = (staging.staging_root() / agent if agent else core.wiki_dir() / "concepts") / f"{slug}.md"
     p.parent.mkdir(parents=True, exist_ok=True)
-    meta = [f"title: {core._one_line(title) or slug}", f"created: {core._today()}",
+    meta = [f"title: {_scalar(core._one_line(title) or slug)}", f"created: {core._today()}",
             f"applies_when: [{', '.join(tags)}]"]
     if agent:
         meta.insert(1, "type: concept")  # staging merge routes by type
@@ -105,7 +112,7 @@ def save_lesson(name: str, title: str, applies_when: list[str], body: str,
         meta.append(f"learned_on: {core.safe_slug(learned_on, 'learned_on')}")
     for key, value in (("cue", cue), ("evidence", evidence), ("confidence", confidence)):
         if value and value.strip():
-            meta.append(f"{key}: {core._one_line(value)}")
+            meta.append(f"{key}: {_scalar(core._one_line(value))}")
     wiki = core.wiki_dir()
     sch = schema.load_schema(wiki)  # a broken _schema.json fails before anything is written
     previous = p.read_text(encoding="utf-8") if p.exists() else None
