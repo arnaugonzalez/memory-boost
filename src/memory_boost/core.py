@@ -87,13 +87,26 @@ FRESHNESS_WEIGHT = {"current": 1.0, "unclassified": 1.0, "review": 0.85, "histor
 # Frontmatter `status:` values accepted as aliases (wikis written in Spanish).
 STATUS_ALIASES = {"vigente": "current", "revisar": "review", "historico": "historic",
                   "histórico": "historic", "accepted": "current", "active": "current",
-                  "proposed": "review"}
+                  "proposed": "review", "rejected": "historic"}
 
 # How many of a project's most recent log entries count as "current": used
 # both to classify log chunks and to cap the recent activity in brief().
 CURRENT_LOG_ENTRIES_PER_PROJECT = 3
 # Open pending items shown per project in brief() (the list is already severity-sorted).
 BRIEF_PENDING_ITEMS = 8
+# Accepted decisions and open questions of the project shown in brief().
+BRIEF_DECISIONS = 8
+BRIEF_QUESTIONS = 5
+# Accepted `project: global` decisions shown in every project's brief.
+BRIEF_GLOBAL_DECISIONS = 5
+# brief() without an explicit budget and without `_schema.json` "brief" config.
+BRIEF_BUDGET = 1200
+# Cross-project block (`"brief": {"<project>": {"cross": true}}` in _schema.json).
+BRIEF_CROSS = 10
+# Page scopes that travel to other projects in the cross block (`"cross_scopes"` overrides).
+BRIEF_CROSS_SCOPES = ("transferible",)
+BRIEF_UNVERIFIED = 8
+BRIEF_OWN_RESULTS = 10
 # Log bullets that carry v2 pending ids ("[proj#n|sN]"): brief() takes those from the
 # open-pending fold instead, so a closed item does not reappear through the log.
 _PENDING_TAG_RE = re.compile(r"\[[a-z0-9-]+#\d+\|")
@@ -165,11 +178,26 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
     m = FRONTMATTER_RE.match(text)
     if not m:
         return {}, text
-    meta = {}
+    meta: dict = {}
+    block: list[str] | None = None  # items of a block list (`key:` then `- x` lines)
+    key = ""
     for line in m.group(1).splitlines():
+        item = line.strip()
+        if block is not None and item.startswith("-"):
+            if v := item[1:].strip().strip("\"'"):
+                block.append(v)
+            continue
+        if block:
+            meta[key] = "[" + ", ".join(block) + "]"  # same text as an inline list
+        block = None
         if ":" in line:
-            k, v = line.split(":", 1)
-            meta[k.strip()] = v.strip().strip('"')
+            key, v = line.split(":", 1)
+            key, v = key.strip(), v.strip().strip('"')
+            meta[key] = v
+            if not v:
+                block = []
+    if block:
+        meta[key] = "[" + ", ".join(block) + "]"
     return meta, text[m.end():]
 
 
@@ -208,6 +236,8 @@ def chunk_page(path: Path, kind: str) -> tuple[list[dict], dict]:
         project = path.stem
         for suf in HISTORY_SUFFIXES:
             project = project.removesuffix(suf)
+    elif kind in ("decision", "oferta", "pregunta") and (own := _fm_list(meta.get("project"))):
+        project = norm_project(own[0])
 
     sections: list[tuple[str | None, list[str]]] = []
     cur_title: str | None = None
@@ -235,6 +265,8 @@ def chunk_page(path: Path, kind: str) -> tuple[list[dict], dict]:
             "date": meta.get("updated") or meta.get("created"),
             "freshness": _freshness(kind, title, content, meta, is_history),
             "body": content,
+            "scope": (meta.get("scope") or "").strip() or None,
+            "resultado": (meta.get("resultado") or "").strip() or None,
         })
     return chunks, meta
 
@@ -289,16 +321,21 @@ def _log_chunks(path: Path) -> list[dict]:
         "date": e["date"],
         "freshness": "current" if i in current else "historic",
         "body": e["action"] + ("\n" + "\n".join(e["bullets"]) if e["bullets"] else ""),
+        "scope": None,
+        "resultado": None,
     } for i, e in enumerate(entries)]
 
 
 # --- index -----------------------------------------------------------------
 
+# Bump when `docs` changes shape: _connect() drops the cached tables and the next
+# refresh_index() rebuilds them (the index is a cache; the wiki is the source).
+INDEX_VERSION = 3
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, mtime REAL, content_hash TEXT);
 CREATE TABLE IF NOT EXISTS docs(
   id INTEGER PRIMARY KEY, ref TEXT UNIQUE, path TEXT, kind TEXT, project TEXT,
-  title TEXT, date TEXT, freshness TEXT, body TEXT
+  title TEXT, date TEXT, freshness TEXT, body TEXT, scope TEXT, resultado TEXT
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
   title, body, content='docs', content_rowid='id',
@@ -320,17 +357,38 @@ PAGE_DIRS = (("project", "projects"), ("decision", "decisions"),
              ("concept", "concepts"), ("context", "context"))
 
 
+def page_dirs(wiki: Path | None = None) -> tuple[tuple[str, str], ...]:
+    """(type, dir) pairs from `wiki/_schema.json`; PAGE_DIRS when there is no schema
+    (or it is unreadable: `memory-boost check` reports that, indexing must not stop)."""
+    w = wiki_dir() if wiki is None else Path(wiki)
+    if not (w / "_schema.json").exists():
+        return PAGE_DIRS
+    from memory_boost import schema  # schema imports core
+    try:
+        types = schema.load_schema(w).get("types", {})
+    except ValueError:
+        return PAGE_DIRS
+    return tuple((name, d["dir"]) for name, d in types.items() if isinstance(d, dict) and d.get("dir")) \
+        or PAGE_DIRS
+
+
 def _connect() -> sqlite3.Connection:
     p = index_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(p)
+    if conn.execute("PRAGMA user_version").fetchone()[0] != INDEX_VERSION:
+        conn.executescript("DROP TABLE IF EXISTS docs_fts; DROP TABLE IF EXISTS docs; "
+                           "DROP TABLE IF EXISTS files;")
+        conn.executescript(SCHEMA)
+        conn.execute(f"PRAGMA user_version = {INDEX_VERSION}")
+        conn.commit()
     conn.executescript(SCHEMA)
     return conn
 
 
 def _wiki_files() -> list[tuple[Path, str]]:
     w = wiki_dir()
-    out = [(p, kind) for kind, sub in PAGE_DIRS for p in sorted((w / sub).glob("*.md"))]
+    out = [(p, kind) for kind, sub in page_dirs(w) for p in sorted((w / sub).glob("*.md"))]
     out += [(w / n, "__log__") for n in ("log.md", "log-archive.md") if (w / n).exists()]
     return out
 
@@ -371,8 +429,9 @@ def refresh_index(force: bool = False) -> dict:
                     warnings.append(f"decision past review_by={review_by}: {path.name}")
         for c in chunks:
             conn.execute(
-                "INSERT OR REPLACE INTO docs(ref,path,kind,project,title,date,freshness,body) "
-                "VALUES (:ref,:path,:kind,:project,:title,:date,:freshness,:body)", c)
+                "INSERT OR REPLACE INTO docs"
+                "(ref,path,kind,project,title,date,freshness,body,scope,resultado) "
+                "VALUES (:ref,:path,:kind,:project,:title,:date,:freshness,:body,:scope,:resultado)", c)
         conn.execute("INSERT OR REPLACE INTO files(path,mtime,content_hash) VALUES (?,?,?)",
                      (rel, mtime, h))
         stats["indexed"] += 1
@@ -407,17 +466,24 @@ def _hit(ref, path, kind, proj, title, date, fr, extract) -> dict:
             "date": date, "freshness": fr, "extract": extract}
 
 
+def _scope_filter(conn: sqlite3.Connection, caller: str | None) -> None:
+    """SQL function `scope_ok(scope)`: scope_visible() for `caller`, its scope read once."""
+    caller_scope = project_scope(caller)
+    conn.create_function("scope_ok", 1, lambda s: _scope_ok(s, caller_scope), deterministic=True)
+
+
 def _fts_hits(conn: sqlite3.Connection, query: str, project: str | None,
               include_historic: bool, n: int) -> list[dict]:
     sql = ("SELECT d.ref, d.path, d.kind, d.project, d.title, d.date, d.freshness, "
            "snippet(docs_fts, 1, '', '', '…', 12), bm25(docs_fts) "
-           "FROM docs_fts JOIN docs d ON d.id = docs_fts.rowid WHERE docs_fts MATCH ?")
+           "FROM docs_fts JOIN docs d ON d.id = docs_fts.rowid WHERE docs_fts MATCH ? "
+           "AND scope_ok(d.scope)")
     params: list = [_fts_query(query)]
     if project:
         sql += " AND d.project = ?"
         params.append(norm_project(project))
-    if not include_historic:
-        sql += " AND d.freshness != 'historic'"
+    if not include_historic:  # a historic page with a `resultado` is a learning record: kept
+        sql += " AND (d.freshness != 'historic' OR COALESCE(d.resultado, '') != '')"
     sql += " ORDER BY bm25(docs_fts) LIMIT ?"
     params.append(n)
     rows = conn.execute(sql, params).fetchall()
@@ -430,12 +496,14 @@ def _semantic_hits(conn: sqlite3.Connection, query: str, project: str | None,
                    include_historic: bool, n: int) -> list[dict]:
     hits = []
     for doc_id, dist in semantic.search(conn, query, n):
-        ref, path, kind, proj, title, date, fr, body = conn.execute(
-            "SELECT ref, path, kind, project, title, date, freshness, body FROM docs WHERE id = ?",
-            (doc_id,)).fetchone()
+        ref, path, kind, proj, title, date, fr, body, ok, res = conn.execute(
+            "SELECT ref, path, kind, project, title, date, freshness, body, scope_ok(scope), "
+            "resultado FROM docs WHERE id = ?", (doc_id,)).fetchone()
+        if not ok:
+            continue
         if project and proj != norm_project(project):
             continue
-        if not include_historic and fr == "historic":
+        if not include_historic and fr == "historic" and not res:
             continue
         extract = " ".join((body or "").split())[:160]
         weight = FRESHNESS_WEIGHT.get(fr, 1.0)
@@ -459,8 +527,12 @@ def _hybrid_hits(conn: sqlite3.Connection, query: str, project: str | None,
 
 
 def recall(query: str, project: str | None = None, limit: int = 8,
-           include_historic: bool = False, mode: str | None = None) -> list[dict]:
+           include_historic: bool = False, mode: str | None = None,
+           caller: str | None = None) -> list[dict]:
     """Search pages and log entries, with stale knowledge down-weighted.
+
+    Pages scoped to a client the caller may not see (scope_visible) are never returned;
+    the caller is `caller`, else `project`.
 
     mode: "fts" (bm25), "semantic" (EmbeddingGemma vectors) or "hybrid" (RRF of both). Default:
     MEMORY_BOOST_RECALL_MODE, else "hybrid" when semantic.enabled(), else "fts". Semantic modes
@@ -471,6 +543,7 @@ def recall(query: str, project: str | None = None, limit: int = 8,
     if mode not in RECALL_MODES:
         raise ValueError(f"unknown recall mode {mode!r}; use one of {', '.join(RECALL_MODES)}")
     conn = _connect()
+    _scope_filter(conn, caller or project)
     try:
         if mode == "fts":
             hits = _fts_hits(conn, query, project, include_historic, limit * 3)
@@ -488,10 +561,52 @@ def recall(query: str, project: str | None = None, limit: int = 8,
 
 # --- brief (the SessionStart payload) ----------------------------------------
 
-def _catalog() -> str:
+def project_scope(project: str | None) -> str | None:
+    """`scope` of wiki/projects/<project>.md; None without project, page or field."""
+    if not project:
+        return None
+    try:
+        meta, _ = parse_frontmatter((wiki_dir() / "projects" / f"{norm_project(project)}.md")
+                                    .read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return None
+    return (meta.get("scope") or "").strip() or None
+
+
+def _scope_ok(page_scope: str | None, caller_scope: str | None) -> bool:
+    """The rule behind scope_visible(), with the caller's scope already read."""
+    page_scope = (page_scope or "").strip()
+    if not page_scope.startswith("cliente:"):
+        return True
+    caller_scope = (caller_scope or "").strip()
+    if caller_scope == "transferible":
+        return False
+    if caller_scope.startswith("cliente:"):
+        return caller_scope == page_scope
+    return True  # personal, no scope or no project: the owner sees every client
+
+
+def scope_visible(page_scope: str | None, caller_project: str | None) -> bool:
+    """Whether a page with `page_scope` may reach `caller_project`. A `cliente:Y` page is
+    invisible to a project scoped `cliente:X` (X != Y) and to a `transferible` project;
+    `personal` projects, projects without scope and callers without project see it."""
+    return _scope_ok(page_scope, project_scope(caller_project))
+
+
+def _page_scope(p: Path) -> str | None:
+    try:
+        meta, _ = parse_frontmatter(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return None
+    return meta.get("scope")
+
+
+def _catalog(project: str | None = None) -> str:
     lines = []
+    caller_scope = project_scope(project)
     for sub, label in (("projects", "Projects"), ("decisions", "Decisions")):
-        names = sorted(p.stem for p in (wiki_dir() / sub).glob("*.md") if not _is_history(p.stem))
+        names = sorted(p.stem for p in (wiki_dir() / sub).glob("*.md")
+                       if not _is_history(p.stem) and _scope_ok(_page_scope(p), caller_scope))
         if names:
             lines.append(f"{label}: " + ", ".join(names))
     return "\n".join(lines)
@@ -513,16 +628,185 @@ def truncate(text: str, cap: int, ref_hint: str) -> str:
     return "\n".join(out)
 
 
-def brief(cwd_or_project: str | None, budget: int = 1200) -> dict:
+def _fm_list(value: str | None) -> list[str]:
+    """'[a, b]' / 'a, b' / 'a' -> ['a', 'b'] (the flat frontmatter parser keeps lists as text)."""
+    v = (value or "").strip().strip("[]")
+    return [x.strip().strip("'\"") for x in v.split(",") if x.strip().strip("'\"")]
+
+
+def _capped(lines: list[str], cap: int) -> list[str]:
+    """First `cap` lines plus a `(+N más → memory_recall)` line when some were cut."""
+    if len(lines) <= cap:
+        return lines
+    return lines[:cap] + [f"- (+{len(lines) - cap} más → memory_recall)"]
+
+
+def _project_pages(sub: str, project: str, status: str,
+                   caller: str | None = None) -> list[tuple[str, dict]]:
+    """(slug, meta) of wiki/<sub>/*.md tied to `project` (field `project` or `aplica_a`)
+    with the given status and visible to `caller` (default: `project`),
+    newest `created` first (slug breaks ties)."""
+    found = []
+    caller_scope = project_scope(caller or project)
+    for p in sorted((wiki_dir() / sub).glob("*.md")):
+        if _is_history(p.stem):
+            continue
+        try:
+            meta, _ = parse_frontmatter(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        if (meta.get("status") or "").lower() != status or not _scope_ok(meta.get("scope"), caller_scope):
+            continue
+        projects = {norm_project(x) for x in _fm_list(meta.get("project")) + _fm_list(meta.get("aplica_a"))}
+        if project in projects:
+            found.append((p.stem, meta))
+    found.sort(key=lambda sm: sm[0])
+    found.sort(key=lambda sm: sm[1].get("created") or "", reverse=True)
+    return found
+
+
+def _decision_lines(project: str, limit: int = BRIEF_DECISIONS,
+                    caller: str | None = None) -> list[str]:
+    """Accepted decisions of `project`, newest first, capped at `limit`. A `resultado`
+    other than `acertada` is shown as a `[sin_verificar]`/`[pendiente]`/`[erronea]` suffix."""
+    today, lines = _today(), []
+    for slug, meta in _project_pages("decisions", project, "accepted", caller):
+        line = f"- [{meta.get('created') or '?'}] {_one_line(meta.get('title') or slug)}"
+        if (resultado := (meta.get("resultado") or "").strip()) and resultado != "acertada":
+            line += f" [{resultado}]"
+        if rb := meta.get("review_by"):
+            line += f" (review_by {rb}{'; ⚠ vencida' if rb < today else ''})"
+        lines.append(line + f' → memory_page("{slug}")')
+    return _capped(lines, limit)
+
+
+def _question_lines(project: str) -> list[str]:
+    lines = []
+    for slug, meta in _project_pages("preguntas", project, "abierta"):
+        lines.append(f"- {_one_line(meta.get('title') or slug)} (decide: {meta.get('decide') or '?'}; "
+                     f"opciones: {len(_fm_list(meta.get('opciones')))}) → memory_page(\"{slug}\")")
+    return _capped(lines, BRIEF_QUESTIONS)
+
+
+def _brief_config(project: str | None) -> dict:
+    """`"brief": {"<project>": {"budget": int, "cross": bool, "decisions": int,
+    "cross_scopes": [str]}}` from `_schema.json`;
+    {} without schema, without entry or with an unreadable schema."""
+    w = wiki_dir()
+    if not project or not (w / "_schema.json").exists():
+        return {}
+    from memory_boost import schema  # schema imports core
+    try:
+        cfg = (schema.load_schema(w).get("brief") or {}).get(project)
+    except (ValueError, AttributeError):
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+RESULT_DIRS = ("decision", "oferta")
+
+
+def _result_pages() -> list[tuple[str, dict]]:
+    """(slug, meta) of every decision/oferta page that has a `resultado`,
+    newest `created` first (slug breaks ties)."""
+    found = []
+    for kind, sub in page_dirs():
+        if kind not in RESULT_DIRS:
+            continue
+        for p in sorted((wiki_dir() / sub).glob("*.md")):
+            if _is_history(p.stem):
+                continue
+            try:
+                meta, _ = parse_frontmatter(p.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError):
+                continue
+            if (meta.get("resultado") or "").strip():
+                found.append((p.stem, meta))
+    found.sort(key=lambda sm: sm[0])
+    found.sort(key=lambda sm: sm[1].get("created") or "", reverse=True)
+    return found
+
+
+def _own_projects(meta: dict) -> set[str]:
+    return {norm_project(x) for x in _fm_list(meta.get("project"))}
+
+
+def _cross_lines(project: str, pages: list[tuple[str, dict]],
+                 scopes: tuple[str, ...] | list[str] = BRIEF_CROSS_SCOPES) -> list[str]:
+    """Pages of other projects with a verified result (acertada/erronea) that may travel
+    here: scope in `scopes` (default transferible), or aplica_a/transferido_de naming the
+    project. A page scoped to a client (`cliente:<x>`) only shows where scope_visible() lets
+    it: no leaks between clients, whatever `scopes` says."""
+    caller_scope = project_scope(project)
+    travel = {x.strip() for x in scopes if isinstance(x, str) and x.strip()
+              and (not x.strip().startswith("cliente:") or x.strip() == (caller_scope or "").strip())}
+    lines = []
+    for slug, meta in pages:
+        resultado = (meta.get("resultado") or "").strip()
+        if resultado not in ("acertada", "erronea") or project in _own_projects(meta):
+            continue
+        scope = (meta.get("scope") or "").strip()
+        if not _scope_ok(scope, caller_scope):
+            continue
+        linked = {norm_project(x)
+                  for x in _fm_list(meta.get("aplica_a")) + _fm_list(meta.get("transferido_de"))}
+        if scope not in travel and project not in linked:
+            continue
+        origin = ", ".join(sorted(_own_projects(meta))) or (meta.get("cliente") or "?").strip()
+        line = f"- [{origin}] {_one_line(meta.get('title') or slug)} — {resultado}"
+        if aprendizaje := (meta.get("aprendizaje") or "").strip():
+            line += f": {_one_line(aprendizaje)}"
+        lines.append(line + f' → memory_page("{slug}")')
+    return _capped(lines, BRIEF_CROSS)
+
+
+def _own_result_lines(project: str, pages: list[tuple[str, dict]]) -> list[str]:
+    """The project's own decisions/ofertas with a verified result: what already went
+    right or wrong here, so the agent doesn't repeat a mistake or drop what worked."""
+    lines, caller_scope = [], project_scope(project)
+    for slug, meta in pages:
+        resultado = (meta.get("resultado") or "").strip()
+        if resultado not in ("acertada", "erronea") or project not in _own_projects(meta):
+            continue
+        if not _scope_ok(meta.get("scope"), caller_scope):
+            continue
+        line = f"- [{meta.get('created') or '?'}] {_one_line(meta.get('title') or slug)} — {resultado}"
+        if aprendizaje := (meta.get("aprendizaje") or "").strip():
+            line += f": {_one_line(aprendizaje)}"
+        lines.append(line + f' → memory_page("{slug}")')
+    return _capped(lines, BRIEF_OWN_RESULTS)
+
+
+def _unverified_lines(project: str, pages: list[tuple[str, dict]]) -> list[str]:
+    lines, caller_scope = [], project_scope(project)
+    for slug, meta in pages:
+        if (meta.get("resultado") or "").strip() != "sin_verificar":
+            continue
+        if not _scope_ok(meta.get("scope"), caller_scope):
+            continue
+        if project not in _own_projects(meta) | {norm_project(x) for x in _fm_list(meta.get("aplica_a"))}:
+            continue
+        lines.append(f"- [{meta.get('created') or '?'}] {_one_line(meta.get('title') or slug)}"
+                     f' → memory_page("{slug}")')
+    return _capped(lines, BRIEF_UNVERIFIED)
+
+
+def brief(cwd_or_project: str | None, budget: int | None = None) -> dict:
     """Cheap, cwd-aware orientation (~budget chars): catalog + the project's
-    stable context + its latest log entries. Used by the hook and the MCP tool."""
+    stable context + its latest log entries. Used by the hook and the MCP tool.
+    Without an explicit budget, `_schema.json` "brief".<project>.budget or BRIEF_BUDGET."""
     project = resolve_project(cwd_or_project) if cwd_or_project else None
+    cfg = _brief_config(project)
+    if budget is None:
+        b = cfg.get("budget")
+        budget = b if isinstance(b, int) and not isinstance(b, bool) and b > 0 else BRIEF_BUDGET
     w = wiki_dir()
     blocks = [
         "## Memory\n"
         "Tools: memory_recall(query), memory_page(name, section), memory_save(...), "
         "memory_checkpoint(...), memory_lesson(...).",
-        "### Index\n" + truncate(_catalog() or "(empty wiki)", budget * 7 // 12, "memory_page"),
+        "### Index\n" + truncate(_catalog(project) or "(empty wiki)",
+                                  budget * (3 if project else 7) // 12, "memory_page"),
     ]
     entries = parse_log(w / "log.md")
     probs = log_problems(entries)
@@ -534,6 +818,45 @@ def brief(cwd_or_project: str | None, budget: int = 1200) -> dict:
         top = next((c for c in chunks if c["ref"].endswith("#top")), None)
         if top and top["body"]:
             blocks.append(f"### {project} — context\n" + truncate(top["body"], budget * 3 // 12, top["ref"]))
+        n_dec = cfg.get("decisions")
+        n_dec = n_dec if isinstance(n_dec, int) and not isinstance(n_dec, bool) and n_dec >= 0 \
+            else BRIEF_DECISIONS
+        dec_lines, q_lines = _decision_lines(project, n_dec), _question_lines(project)
+        glob_lines = ([] if project == "global" else
+                      _decision_lines("global", BRIEF_GLOBAL_DECISIONS, caller=project))
+        if dec_lines or q_lines or glob_lines:
+            # Both blocks share one budget slice; the instruction closes the last one.
+            cap = budget * 3 // 12
+            dec_cap = cap // 2 if q_lines else cap
+            if dec_lines:
+                blocks.append(f"### {project} — decisiones vigentes\n"
+                              + truncate("\n".join(dec_lines), dec_cap, "memory_recall"))
+            if glob_lines:
+                blocks.append("### Decisiones globales\n"
+                              + truncate("\n".join(glob_lines), budget * 2 // 12, "memory_recall"))
+            if q_lines:
+                blocks.append(f"### {project} — preguntas abiertas\n"
+                              + truncate("\n".join(q_lines), cap - (dec_cap if dec_lines else 0),
+                                         "memory_recall"))
+            blocks[-1] += ("\nAntes de proponer o ejecutar algo, contrástalo con estas decisiones y "
+                           "preguntas: si choca, dilo y cita la página; si responde una pregunta, "
+                           "propón cerrarla.")
+        pages = _result_pages()
+        if own := _own_result_lines(project, pages):
+            blocks.append(f"### {project} — lo que ya salió bien o mal\n"
+                          + truncate("\n".join(own), budget * 3 // 12, "memory_recall")
+                          + "\nNo repitas lo que salió mal ni abandones lo que funcionó sin decirlo.")
+        if cfg.get("cross") is True:
+            scopes = cfg.get("cross_scopes")
+            scopes = scopes if isinstance(scopes, list) else BRIEF_CROSS_SCOPES
+            if cross := _cross_lines(project, pages, scopes):
+                blocks.append("### De otros proyectos — decisiones y ofertas con resultado\n"
+                              + truncate("\n".join(cross), budget * 3 // 12, "memory_recall"))
+        if unverified := _unverified_lines(project, pages):
+            blocks.append("### Sin verificar\n"
+                          + truncate("\n".join(unverified), budget * 2 // 12, "memory_recall")
+                          + "\nEsto se probó pero no se verificó: no lo trates como hecho; "
+                            "si hoy se puede comprobar, propónlo.")
         recent = [e for e in valid if e["project"] == project][-CURRENT_LOG_ENTRIES_PER_PROJECT:]
         if recent:
             lines = []
@@ -578,6 +901,9 @@ def brief(cwd_or_project: str | None, budget: int = 1200) -> dict:
             blocks.append(f"### {project} — drift\n" + "\n".join(lines))
         if found := lessons.lessons_for(project):
             blocks.append("### Lessons from other projects\n" + "\n".join(lessons.format_lessons(found)))
+    from memory_boost import staging
+    if n_staged := len(staging.pending_files(w)):
+        blocks.append(f"### staging — {n_staged} pendientes (memory-boost staging list)")
     if probs:
         blocks.append(f"### log.md — {len(probs)} unparseable headers\n" + "\n".join(probs))
     return {"text": "\n\n".join(blocks), "project": project, "pending_open": pending_open}
@@ -886,7 +1212,9 @@ def ensure_project_page(project: str) -> Path:
     p = wiki_dir() / "projects" / f"{slug}.md"
     if not p.exists():
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(f"---\ntitle: {slug}\ncreated: {_today()}\n---\n# {slug}\n\n"
+        # scope personal: the safe default, a new project never crosses to another client
+        p.write_text(f"---\ntitle: {slug}\ncreated: {_today()}\ntype: project\nscope: personal\n---\n"
+                     f"# {slug}\n\n"
                      "(Stable context: what this project is, where it lives, how to run it.)\n",
                      encoding="utf-8")
     return p
@@ -1076,18 +1404,23 @@ def save_summary(action: str, out: dict) -> str:
 
 
 SHELF_DIRS = ("concepts", "projects", "decisions")
+SHELF_TYPES = {"concepts": "concept", "projects": "project", "decisions": "decision"}
 SHELF_TEXT_CAP = 500
 
 
-def _set_updated(text: str, today: str) -> str:
+def _set_updated(text: str, today: str, defaults: dict | None = None) -> str:
+    """Set `updated:` and add each `defaults` key the frontmatter lacks."""
     m = FRONTMATTER_RE.match(text)
+    extra = [f"{k}: {v}" for k, v in (defaults or {}).items()]
     if not m:
-        return f"---\nupdated: {today}\n---\n{text}"
+        return "---\n" + "\n".join([f"updated: {today}"] + extra) + f"\n---\n{text}"
     head = m.group(1).splitlines()
     if any(ln.startswith("updated:") for ln in head):
         head = [f"updated: {today}" if ln.startswith("updated:") else ln for ln in head]
     else:
         head.append(f"updated: {today}")
+    head += [f"{k}: {v}" for k, v in (defaults or {}).items()
+             if not any(ln.startswith(f"{k}:") for ln in head)]
     return "---\n" + "\n".join(head) + "\n---\n" + text[m.end():]
 
 
@@ -1104,11 +1437,12 @@ def shelf(text: str, page: str = "concepts/idea-shelf", project: str | None = No
     tag = f" ({norm_project(project)})" if project else ""
     line = f"- [{today}]{tag} {idea}"
     path = wiki_dir() / rel_dir / f"{slug}.md"
+    defaults = {"type": SHELF_TYPES[rel_dir], "scope": "personal"}
     if path.exists():
-        body = _set_updated(path.read_text(encoding="utf-8"), today)
+        body = _set_updated(path.read_text(encoding="utf-8"), today, defaults)
     else:
-        body = (f"---\ntitle: {slug}\ncreated: {today}\nupdated: {today}\ntype: concept\n---\n"
-                "# Idea shelf\n\n")
+        body = (f"---\ntitle: {slug}\ncreated: {today}\nupdated: {today}\n"
+                f"type: {defaults['type']}\nscope: personal\n---\n# Idea shelf\n\n")
     if not body.endswith("\n"):
         body += "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1121,7 +1455,7 @@ def shelf(text: str, page: str = "concepts/idea-shelf", project: str | None = No
 def page_path(name: str) -> tuple[str, Path] | None:
     """(kind, path) of the wiki page called `name`, or None if no section has it."""
     slug = safe_slug(name, "page name")
-    for kind, sub in PAGE_DIRS:
+    for kind, sub in page_dirs():
         p = wiki_dir() / sub / f"{slug}.md"
         if p.exists():
             return kind, p
@@ -1281,3 +1615,264 @@ def resume_text(project: str, session_id: str | None = None, budget: int = 1200)
         lines.append("Other active sessions on this project (don't step on their scope):")
         lines += format_other_sessions(others)
     return truncate("\n".join(lines), budget, "memory_resume")
+
+
+# --- preguntas y ofertas: nacen por tool/CLI, validadas contra wiki/_schema.json --------
+
+QUESTION_CLOSE_STATUSES = ("respondida", "descartada")
+OFFER_DRAFTS_AGENT = "drafts"  # wiki/staging/drafts/: borradores desde eventos `money`
+MONEY_TO_OFFER_STATUS = {"draft": "borrador", "sent": "enviada", "accepted": "aceptada",
+                         "paid": "aceptada", "rejected": "rechazada"}
+
+
+def _fm_value(value) -> str:
+    """One-line frontmatter value, quoted when a YAML reader would misread it."""
+    from memory_boost.lessons import _scalar
+    return _scalar(_one_line(str(value)))
+
+
+def _fm_items(values: list[str]) -> str:
+    """'[a, b]'; an item with ',', ':', '#', quotes or brackets goes in double quotes."""
+    items = [_one_line(v) for v in values if v and v.strip()]
+    return "[" + ", ".join(json.dumps(v, ensure_ascii=False) if re.search(r"[,:#\[\]{}\"']", v) else v
+                           for v in items) + "]"
+
+
+def _typed_dir(ptype: str) -> tuple[Path, dict, Path, str | None]:
+    """(wiki, schema, folder for a new `ptype` page, staging agent). The folder is
+    wiki/<dir of the type> or wiki/staging/<agent>/ with MEMORY_BOOST_STAGING_AGENT."""
+    from memory_boost import schema, staging
+    wiki = wiki_dir()
+    sch = schema.load_schema(wiki)  # a broken _schema.json fails before anything is written
+    tdef = sch.get("types", {}).get(ptype)
+    if not isinstance(tdef, dict) or not tdef.get("dir"):
+        raise ValueError(f"wiki/_schema.json no declara el tipo {ptype!r} (con su 'dir'): "
+                         f"añádelo antes de crear páginas {ptype}")
+    agent = staging.staging_agent()
+    return wiki, sch, (staging.staging_root(wiki) / agent if agent else wiki / tdef["dir"]), agent
+
+
+def _write_checked(p: Path, text: str, sch: dict, wiki: Path, staged: bool, what: str) -> Path:
+    """Write `text` to `p`, validate it; on errors restore what was there and raise."""
+    from memory_boost import schema, staging
+    p.parent.mkdir(parents=True, exist_ok=True)
+    previous = p.read_text(encoding="utf-8") if p.exists() else None
+    p.write_text(text, encoding="utf-8")
+    errors = (staging.check_staged if staged else schema.check_page)(p, sch, wiki)
+    if errors:
+        if previous is None:
+            p.unlink()
+        else:
+            p.write_text(previous, encoding="utf-8")
+        raise ValueError(f"{what} rejected by wiki/_schema.json:\n" + "\n".join(errors))
+    return p
+
+
+def _page_text(meta: list[str], title: str, body: str) -> str:
+    return "---\n" + "\n".join(meta) + f"\n---\n# {title}\n\n" + (body.strip() + "\n" if body.strip() else "")
+
+
+def save_question(project: str, title: str, decide: str, opciones: list[str] | None = None,
+                  postura: str | None = None, body: str = "", scope: str | None = None) -> Path:
+    """Open a question: wiki/<dir of pregunta>/<slug>.md with status abierta. `decide`:
+    who answers it (the schema's enum); `scope` defaults to the project's. Validated
+    against wiki/_schema.json; a rejected page is not left behind."""
+    proj = safe_slug(project, "project")
+    title = _one_line(title)
+    if not title:
+        raise ValueError("title is empty")
+    slug = safe_slug(slugify(title)[:80].strip("-") or "", "question title")
+    if not _one_line(decide or ""):
+        raise ValueError("decide is empty (who answers: e.g. user | agent | client)")
+    wiki, sch, folder, agent = _typed_dir("pregunta")
+    p = folder / f"{slug}.md"
+    if p.exists():
+        raise ValueError(f"the question {slug!r} already exists ({p}): close it or use another title")
+    scope = _one_line(scope or "") or project_scope(proj)
+    meta = [f"title: {_fm_value(title)}", f"created: {_today()}", "type: pregunta"]
+    if scope:
+        meta.append(f"scope: {scope}")
+    meta += [f"project: {proj}", "status: abierta", f"decide: {_one_line(decide)}"]
+    if opciones and any(o.strip() for o in opciones):
+        meta.append(f"opciones: {_fm_items(opciones)}")
+    if postura and postura.strip():
+        meta.append(f"postura: {_fm_value(postura)}")
+    return _write_checked(p, _page_text(meta, title, body), sch, wiki, bool(agent), "question")
+
+
+def close_question(slug: str, status: str = "respondida", resuelta_por: str | None = None) -> Path:
+    """Close an open question: status respondida | descartada, `resuelta_por` = the
+    decision that answers it, `updated` = today. With MEMORY_BOOST_STAGING_AGENT the
+    closed copy goes to the staging queue and the wiki page is left as it was."""
+    if status not in QUESTION_CLOSE_STATUSES:
+        raise ValueError(f"invalid status: {status!r} ({'|'.join(QUESTION_CLOSE_STATUSES)})")
+    name = safe_slug(slug, "question")
+    wiki, sch, folder, agent = _typed_dir("pregunta")
+    src = wiki / sch["types"]["pregunta"]["dir"] / f"{name}.md"
+    if agent and (folder / f"{name}.md").exists():
+        src = folder / f"{name}.md"  # a question opened in the queue is closed there
+    if not src.exists():
+        raise ValueError(f"no question {name!r} ({src})")
+    text = src.read_text(encoding="utf-8")
+    m = FRONTMATTER_RE.match(text)
+    if not m:
+        raise ValueError(f"{src}: no frontmatter")
+    sets = {"status": status}
+    if resuelta_por:
+        sets["resuelta_por"] = safe_slug(resuelta_por, "resuelta_por")
+    head = [ln for ln in m.group(1).splitlines() if not any(ln.startswith(f"{k}:") for k in sets)]
+    head += [f"{k}: {v}" for k, v in sets.items()]
+    text = _set_updated("---\n" + "\n".join(head) + "\n---\n" + text[m.end():], _today())
+    return _write_checked(folder / f"{name}.md", text, sch, wiki, bool(agent), "question")
+
+
+def save_offer(project: str, cliente: str, title: str, status: str, importe: float | None = None,
+               moneda: str = "EUR", resultado: str | None = None, evidencia: str | None = None,
+               aprendizaje: str | None = None, body: str = "") -> Path:
+    """Write wiki/<dir of oferta>/<slug>.md with scope cliente:<cliente>. Writing an
+    existing offer again (same title) updates it: `created` and, without a new body,
+    the body are kept. Validated against wiki/_schema.json; a rejected write is undone."""
+    proj = safe_slug(project, "project")
+    client = safe_slug(cliente, "cliente")
+    title = _one_line(title)
+    if not title:
+        raise ValueError("title is empty")
+    if not _one_line(status or ""):
+        raise ValueError("status is empty (e.g. borrador | enviada | aceptada | rechazada)")
+    if importe is not None and (isinstance(importe, bool) or not isinstance(importe, (int, float))):
+        raise ValueError("importe must be a number")
+    slug = safe_slug(slugify(title)[:80].strip("-") or "", "offer title")
+    wiki, sch, folder, agent = _typed_dir("oferta")
+    p = folder / f"{slug}.md"
+    created, old_body = _today(), ""
+    if p.exists():
+        old_meta, old_body = parse_frontmatter(p.read_text(encoding="utf-8"))
+        created = old_meta.get("created") or created
+        old_body = re.sub(r"^\s*# [^\n]*\n", "", old_body, count=1)
+    meta = [f"title: {_fm_value(title)}", f"created: {created}", "type: oferta",
+            f"scope: cliente:{client}", f"cliente: {client}", f"project: {proj}",
+            f"status: {_one_line(status)}"]
+    if p.exists():
+        meta.append(f"updated: {_today()}")
+    if importe is not None:
+        meta += [f"importe: {_amount(importe)}", f"moneda: {_one_line(moneda or 'EUR')}"]
+    for key, value in (("resultado", resultado), ("evidencia", evidencia), ("aprendizaje", aprendizaje)):
+        if value and value.strip():
+            meta.append(f"{key}: {_fm_value(value)}")
+    return _write_checked(p, _page_text(meta, title, body if body.strip() else old_body),
+                          sch, wiki, bool(agent), "offer")
+
+
+def _amount(value) -> str:
+    """1250.0 -> '1250', 1250.5 -> '1250.5' (the schema's number pattern)."""
+    v = float(value)
+    return str(int(v)) if v.is_integer() else f"{v:.2f}".rstrip("0")
+
+
+def _amount_key(value) -> str | None:
+    try:
+        return _amount(value) if value not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _offer_key(meta: dict) -> tuple:
+    return (norm_project((meta.get("project") or "").strip().strip("[]")),
+            slugify(meta.get("cliente") or ""), _amount_key((meta.get("importe") or "").strip()))
+
+
+def _event_client(project: str, ev: dict, ref: str) -> str:
+    """The project's client (scope cliente:<x>), else the event's first org, else the
+    document's name: the 'cliente/concepto' an offer draft is keyed on."""
+    scope = project_scope(project) or ""
+    if scope.startswith("cliente:") and scope[len("cliente:"):]:
+        return slugify(scope[len("cliente:"):])
+    for org in ev.get("orgs") or []:
+        if isinstance(org, str) and slugify(org.split(":", 1)[-1]):
+            return slugify(org.split(":", 1)[-1])
+    return slugify(Path(ref).stem) or "sin-cliente"
+
+
+def offer_drafts(apply: bool = False) -> list[dict]:
+    """One offer draft per (project, cliente/concepto, importe) of the `quote` money
+    entries in the events that no offer (wiki or wiki/staging/drafts/) already has.
+    The latest event of a key sets its status. With apply=True each draft is written to
+    wiki/staging/drafts/<slug>.md (`memory-boost staging merge` moves it into the wiki)."""
+    from memory_boost import staging
+    wiki = wiki_dir()
+    drafts_dir = staging.staging_root(wiki) / OFFER_DRAFTS_AGENT
+    odir = wiki / "ofertas"
+    try:
+        from memory_boost import schema
+        tdef = schema.load_schema(wiki).get("types", {}).get("oferta") or {}
+        odir = wiki / (tdef.get("dir") or "ofertas")
+    except ValueError:
+        pass
+    existing = set()
+    for p in sorted(odir.glob("*.md")) + sorted(drafts_dir.glob("*.md")):
+        try:
+            existing.add(_offer_key(parse_frontmatter(p.read_text(encoding="utf-8"))[0]))
+        except (OSError, UnicodeDecodeError):
+            continue
+    found: dict[tuple, dict] = {}
+    for ev in iter_events():
+        project = norm_project(str(ev.get("project") or ""))
+        if not project or not SLUG_RE.match(project) or not isinstance(ev.get("money"), list):
+            continue
+        for m in ev["money"]:
+            if not isinstance(m, dict) or m.get("kind") != "quote":
+                continue
+            ref = str(m.get("ref") or "")
+            client = _event_client(project, ev, ref)
+            key = (project, client, _amount_key(m.get("amount")))
+            if key in existing:
+                continue
+            ts = str(ev.get("ts") or "")
+            found[key] = {"project": project, "cliente": client, "importe": key[2],
+                          "moneda": m.get("currency") or "EUR", "ref": ref,
+                          "status": MONEY_TO_OFFER_STATUS.get(m.get("status"), "borrador"),
+                          "created": ev.get("date_local") or ts[:10] or _today(), "ts": ts,
+                          "action": _one_line(str(ev.get("action") or ""))}
+    out = []
+    taken = {p.stem for p in drafts_dir.glob("*.md")} | {p.stem for p in odir.glob("*.md")}
+    for d in found.values():
+        base = slugify(f"oferta-{d['project']}-{d['cliente']}-{d['importe'] or Path(d['ref']).stem}")[:72]
+        slug, n = base.strip("-"), 2
+        while slug in taken:
+            slug, n = f"{base}-{n}", n + 1
+        taken.add(slug)
+        d["slug"], d["path"] = slug, str(drafts_dir / f"{slug}.md")
+        out.append(d)
+        if apply:
+            _write_offer_draft(Path(d["path"]), d)
+    return out
+
+
+def _write_offer_draft(p: Path, d: dict) -> None:
+    title = f"Oferta {d['cliente']} ({d['project']})"
+    if d["importe"]:
+        title += f" {d['importe']} {d['moneda']}"
+    meta = [f"title: {_fm_value(title)}", f"created: {d['created']}", "type: oferta",
+            f"scope: cliente:{d['cliente']}", f"cliente: {d['cliente']}", f"project: {d['project']}",
+            f"status: {d['status']}"]
+    if d["importe"]:
+        meta += [f"importe: {d['importe']}", f"moneda: {d['moneda']}"]
+    if d["ref"]:
+        meta.append(f"source: {_fm_value(d['ref'])}")
+    body = (f"Borrador generado por `memory-boost offer drafts` desde el evento {d['ts'] or '?'}"
+            f" ({d['action'] or 'sin acción'}). Revísalo y `memory-boost staging merge`.")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(_page_text(meta, title, body), encoding="utf-8")
+
+
+def format_offer_drafts(drafts: list[dict], applied: bool) -> str:
+    if not drafts:
+        return "(no hay ofertas nuevas que proponer desde eventos money/quote)\n"
+    verb = "escrita" if applied else "se escribiría"
+    lines = [f"{verb}: {d['path']}  [{d['project']} · {d['cliente']} · "
+             f"{(d['importe'] + ' ' + d['moneda']) if d['importe'] else 'sin importe'} · {d['status']}]"
+             for d in drafts]
+    if not applied:
+        lines.append(f"(dry-run) {plural(len(drafts), 'borrador', 'borradores')}; --apply los escribe "
+                     "en wiki/staging/drafts/")
+    return "\n".join(lines) + "\n"

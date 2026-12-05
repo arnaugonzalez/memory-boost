@@ -1,4 +1,4 @@
-"""MCP server exposing the memory as nine tools. Run: `memory-boost serve` (stdio) or
+"""MCP server exposing the memory as eleven tools. Run: `memory-boost serve` (stdio) or
 `memory-boost serve --http` (streamable HTTP, stateless, JSON responses)."""
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ mcp._mcp_server.version = __version__
 
 
 @mcp.tool()
-def memory_brief(project: str | None = None, budget: int = 1200) -> str:
-    """Load orientation (~1k tokens): wiki catalog, project context and recent sessions (`project`: name or path)."""
+def memory_brief(project: str | None = None, budget: int | None = None) -> str:
+    """Load orientation (~1k tokens): wiki catalog, project context and recent sessions (`project`: name or path; budget defaults to wiki/_schema.json "brief")."""
     return core.brief(project, budget=budget)["text"]
 
 
@@ -100,11 +100,51 @@ def memory_drift(project: str | None = None) -> str:
 @mcp.tool()
 def memory_lesson(name: str, title: str, applies_when: list[str], body: str,
                   learned_on: str | None = None, cue: str | None = None,
-                  evidence: str | None = None, confidence: str | None = None) -> str:
-    """Save a cross-project lesson triggered by `applies_when` tags when supported by observed `evidence` (confidence: high|medium|low)."""
+                  evidence: str | None = None, confidence: str | None = None,
+                  scope: str = "transferible") -> str:
+    """Save a cross-project lesson triggered by `applies_when` tags when supported by observed `evidence` (confidence: high|medium|low; scope: transferible|personal|cliente:<slug>)."""
     p = lessons.save_lesson(name, title, applies_when, body, learned_on=learned_on,
-                            cue=cue, evidence=evidence, confidence=confidence)
+                            cue=cue, evidence=evidence, confidence=confidence, scope=scope)
     return f"lesson saved: {p.name} (applies_when: {', '.join(sorted(set(applies_when)))})"
+
+
+@mcp.tool()
+def memory_question(action: str, project: str | None = None, title: str | None = None,
+                    decide: str | None = None, opciones: list[str] | None = None,
+                    postura: str | None = None, body: str = "", scope: str | None = None,
+                    slug: str | None = None, status: str = "respondida",
+                    resuelta_por: str | None = None) -> str:
+    """Open or close a question the project has not decided yet; open ones reach every
+    session brief of the project. action=open: project, title (the question, one line),
+    decide (who answers: user | agent | client), opciones (optional), postura (your
+    current leaning, optional); scope defaults to the project's. action=close: slug,
+    status respondida | descartada, resuelta_por = the decision slug that answers it.
+    Needs the type `pregunta` in wiki/_schema.json; an invalid page is not written."""
+    if action == "open":
+        if not (project and title and decide):
+            raise ValueError("action=open needs project, title and decide")
+        p = core.save_question(project, title, decide, opciones=opciones, postura=postura,
+                               body=body, scope=scope)
+        return f"question opened: {p.stem} ({p})"
+    if action == "close":
+        if not slug:
+            raise ValueError("action=close needs slug")
+        p = core.close_question(slug, status=status, resuelta_por=resuelta_por)
+        return f"question closed: {p.stem} | {status}"
+    raise ValueError(f"invalid action: {action!r} (open|close)")
+
+
+@mcp.tool()
+def memory_offer(project: str, cliente: str, title: str, status: str, importe: float | None = None,
+                 moneda: str = "EUR", resultado: str | None = None, evidencia: str | None = None,
+                 aprendizaje: str | None = None, body: str = "") -> str:
+    """Record (or update, same title) a commercial offer to a client: scope cliente:<cliente>,
+    so only that client's projects and your personal ones see it. status: borrador |
+    enviada | aceptada | rechazada | caducada (the schema's enum). resultado acertada |
+    erronea needs evidencia. Needs the type `oferta` in wiki/_schema.json."""
+    p = core.save_offer(project, cliente, title, status, importe=importe, moneda=moneda,
+                        resultado=resultado, evidencia=evidencia, aprendizaje=aprendizaje, body=body)
+    return f"offer saved: {p.stem} | {status}"
 
 
 def main(http: bool = False, host: str = "127.0.0.1", port: int = 8765) -> None:

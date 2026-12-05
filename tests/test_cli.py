@@ -135,3 +135,100 @@ def test_reports_end_with_next_command_and_help_has_examples(home):
     h = run(["--help"]).stdout
     assert "examples:" in h and "exit codes:" in h
     assert "--json" in run(["brief", "--help"]).stdout
+
+
+def _broken_decision(wiki):
+    p = wiki / "decisions" / "broken.md"
+    p.write_text("---\ntitle: Broken\ncreated: 2026-13-40\n---\n# Broken\n")
+    return p
+
+
+def test_check_clean_wiki_and_broken_page(home):
+    wiki = home / "wiki"
+    r = run(["check", "--all", "--json"])
+    assert r.returncode == 0, r.stdout
+    out = json.loads(r.stdout)
+    assert out["errors"] == [] and out["checked"] == 12 - 1  # every page but log.md
+    bad = _broken_decision(wiki)
+    r = run(["check", str(bad)])
+    assert r.returncode == 1
+    assert r.stdout.strip() == ("decisions/broken.md: created: '2026-13-40' no es una fecha "
+                                "(esperado: YYYY-MM-DD)")
+    assert run(["check", str(wiki / "decisions" / "float-money.md")]).returncode == 0
+    (wiki / "staging" / "hermes").mkdir(parents=True)
+    (wiki / "staging" / "hermes" / "x.md").write_text("no frontmatter\n")
+    (wiki / "_notes.md").write_text("no frontmatter\n")
+    (wiki / "SCHEMA.md").write_text("# docs at the wiki root, not a page\n")
+    assert json.loads(run(["check", "--all", "--json"]).stdout)["checked"] == 12  # + broken.md only
+    assert run(["check"]).returncode == 2
+
+
+def _post_write(path):
+    return run(["hook", "post-write"], stdin=json.dumps(
+        {"tool_name": "Write", "tool_input": {"file_path": str(path)}}))
+
+
+def test_hook_post_write_outside_wiki_is_silent(home, tmp_path):
+    outside = tmp_path / "notes.md"
+    outside.write_text("no frontmatter\n")
+    r = _post_write(outside)
+    assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
+    staged = home / "wiki" / "staging" / "hermes" / "x.md"
+    staged.parent.mkdir(parents=True)
+    staged.write_text("no frontmatter\n")
+    assert (_post_write(staged).returncode, _post_write(staged).stderr) == (0, "")
+    assert _post_write(home / "wiki" / "decisions" / "float-money.md").returncode == 0
+
+
+def test_hook_post_write_rejects_broken_page(home):
+    r = _post_write(_broken_decision(home / "wiki"))
+    assert r.returncode == 2 and r.stdout == ""
+    assert r.stderr.startswith(cli.SCHEMA_REJECT + "\n")
+    assert "decisions/broken.md: created: '2026-13-40' no es una fecha" in r.stderr
+
+
+def test_hook_post_write_malformed_stdin_warns_and_passes(home):
+    r = run(["hook", "post-write"], stdin="{not json")
+    assert r.returncode == 0 and r.stdout == "" and "memory-boost hook post-write" in r.stderr
+
+
+def _qo_schema(home):
+    s = {"version": 1, "scope": {"required": False},
+         "types": {"project": {"dir": "projects", "required": ["title"]},
+                   "decision": {"dir": "decisions", "required": ["title"]},
+                   "concept": {"dir": "concepts", "required": ["title"]},
+                   "context": {"dir": "context", "required": ["title"]},
+                   "pregunta": {"dir": "preguntas", "required": ["title", "project", "status", "decide"]},
+                   "oferta": {"dir": "ofertas", "required": ["title", "cliente", "status", "project"]}},
+         "relations": {}, "rules": []}
+    (home / "wiki/_schema.json").write_text(json.dumps(s), encoding="utf-8")
+
+
+def test_cli_question_open_close_and_offer(home):
+    _qo_schema(home)
+    r = run(["question", "open", "--project", "acme-api", "--title", "¿Monorepo?", "--decide", "user",
+             "--opciones", "sí||no"])
+    assert r.returncode == 0, r.stderr
+    p = home / "wiki/preguntas/monorepo.md"
+    assert "opciones: [sí, no]" in p.read_text()
+    assert run(["question", "close", "--slug", "monorepo"]).returncode == 0
+    assert "status: respondida" in p.read_text()
+    assert run(["question", "open", "--project", "acme-api"]).returncode == 2
+    r = run(["offer", "--project", "acme-api", "--cliente", "acme", "--title", "Web", "--status",
+             "enviada", "--importe", "800"])
+    assert r.returncode == 0, r.stderr
+    assert "importe: 800" in (home / "wiki/ofertas/web.md").read_text()
+
+
+def test_cli_offer_drafts_dry_run_then_apply(home):
+    _qo_schema(home)
+    core.save_full("acme-api", "presupuesto", agent="test", orgs=["Nova"],
+                   money=[{"kind": "quote", "status": "sent", "ref": "p.pdf", "amount": 500}])
+    r = run(["offer", "drafts"])
+    assert r.returncode == 0 and "(dry-run) 1 borrador" in r.stdout
+    assert not (home / "wiki/staging/drafts").exists()
+    r = run(["offer", "drafts", "--apply", "--json"])
+    assert [d["cliente"] for d in json.loads(r.stdout)["drafts"]] == ["nova"]
+    assert len(list((home / "wiki/staging/drafts").glob("*.md"))) == 1
+    assert "no hay ofertas nuevas" in run(["offer", "drafts", "--apply"]).stdout
+    assert len(list((home / "wiki/staging/drafts").glob("*.md"))) == 1

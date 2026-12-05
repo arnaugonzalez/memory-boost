@@ -32,14 +32,16 @@ def test_reflect_filters_single_project_vs_cross_project(home):
             "date_local": "2026-09-24",
             "project": "acme-api",
             "session": {"id": "s3"},
-            "friction": [{"what": "y1", "kind": "tool", "cause": "stale-lock-file", "fix": "Clean lock before run"}],
+            "friction": [{"what": "y1", "kind": "tool", "cause": "stale-lock-file",
+                          "fix": "Clean lock before run"}],
         },
         {
             "ts": "2026-09-24T13:00:00Z",
             "date_local": "2026-09-24",
             "project": "pixel-notes",
             "session": {"id": "s4"},
-            "friction": [{"what": "y2", "kind": "tool", "cause": "stale-lock-file", "fix": "Clean lock before run"}],
+            "friction": [{"what": "y2", "kind": "tool", "cause": "stale-lock-file",
+                          "fix": "Clean lock before run"}],
         },
     ])
 
@@ -68,14 +70,16 @@ def test_reflect_deduplicates_existing_lesson(home):
             "date_local": "2026-09-24",
             "project": "acme-api",
             "session": {"id": "s1"},
-            "friction": [{"what": "y1", "kind": "tool", "cause": "stale-lock-file", "fix": "Clean lock before run"}],
+            "friction": [{"what": "y1", "kind": "tool", "cause": "stale-lock-file",
+                          "fix": "Clean lock before run"}],
         },
         {
             "ts": "2026-09-24T11:00:00Z",
             "date_local": "2026-09-24",
             "project": "pixel-notes",
             "session": {"id": "s2"},
-            "friction": [{"what": "y2", "kind": "tool", "cause": "stale-lock-file", "fix": "Clean lock before run"}],
+            "friction": [{"what": "y2", "kind": "tool", "cause": "stale-lock-file",
+                          "fix": "Clean lock before run"}],
         },
     ])
     res = reflect.reflect_candidates()
@@ -90,14 +94,16 @@ def test_reflect_cli_json_and_apply(home, capsys):
             "date_local": "2026-09-24",
             "project": "acme-api",
             "session": {"id": "s1"},
-            "friction": [{"what": "z1", "kind": "test", "cause": "verify-schema-early", "fix": "Validate schema before deploy"}],
+            "friction": [{"what": "z1", "kind": "test", "cause": "verify-schema-early",
+                          "fix": "Validate schema before deploy"}],
         },
         {
             "ts": "2026-09-24T11:00:00Z",
             "date_local": "2026-09-24",
             "project": "pixel-notes",
             "session": {"id": "s2"},
-            "friction": [{"what": "z2", "kind": "test", "cause": "verify-schema-early", "fix": "Validate schema before deploy"}],
+            "friction": [{"what": "z2", "kind": "test", "cause": "verify-schema-early",
+                          "fix": "Validate schema before deploy"}],
         },
     ])
 

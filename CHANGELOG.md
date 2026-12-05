@@ -2,6 +2,36 @@
 
 ## unreleased
 
+- Preguntas y ofertas nacen por tool: `memory_question` (open|close; CLI `question open|close`) escribe `preguntas/<slug>.md` (`status: abierta`, scope del proyecto; `opciones` opcional al abrir) y la cierra `respondida`/`descartada` con `resuelta_por`; `memory_offer` (CLI `offer`) escribe `ofertas/<slug>.md` con `scope: cliente:<cliente>` (reescribirla conserva `created` y cuerpo). Validan contra `_schema.json`, deshacen si fallan y respetan `MEMORY_BOOST_STAGING_AGENT`. `memory-boost offer drafts [--apply]` propone una oferta por (proyecto, cliente/concepto, importe) de los eventos `money` `quote` sin oferta; `--apply` las deja en `wiki/staging/drafts/` (idempotente).
+- Esquema podado: fuera los tipos `patron`/`invariante` y las relaciones `bloqueado_por`/`reemplaza_a`; `superseded_by` es la única arista de sustitución y se valida como relación (`to: [decision, oferta]`, valor o lista); nueva relación `resuelta_por` (`pregunta` → `decision`); `review_by` solo obligatorio con `status` proposed/accepted (regla `if` con lista) y `oferta` exige `project`. `drift` acepta `superseded_by` en lista y trata `[]` como huérfana.
+- Escritores válidos: `ensure_project_page` escribe `type: project` y `scope: personal`; `shelf` pone `type` según la carpeta (project/decision/concept) y `scope: personal` (también añade los que falten en una página existente), así pasan `check` con scope obligatorio.
+- Brief equilibrado: «lo que ya salió bien o mal» y «Sin verificar» salen siempre (`cross` solo controla «De otros proyectos»); `_schema.json` `brief.<project>` admite `decisions` (tope de vigentes, 8) y `cross_scopes` (por defecto `["transferible"]`; un `cliente:*` ajeno nunca cruza); cada bloque recortado por tope acaba en `- (+N más → memory_recall)`; con proyecto el índice usa 3/12 del budget; nuevo bloque `### Decisiones globales` (`project: global`, accepted, visibles, máx. 5); en vigentes, un `resultado` distinto de `acertada` se marca `[sin_verificar]`/`[pendiente]`/`[erronea]`.
+- Recall para debatir: decisiones/ofertas/preguntas se indexan con su `project` (primero de la lista), una página `historic` con `resultado` sigue saliendo sin `include_historic` (índice versión 3, columna `resultado`), el frontmatter lee listas en bloque (`clave:` + `- x`) igual que en línea, `status: rejected` es `historic` y `source` es clave conocida del schema.
+- Client isolation on every read: `core.scope_visible()` hides a `cliente:Y` page from projects
+  scoped `cliente:X` (X≠Y) and from `transferible` projects, in recall (index gains a `scope`
+  column; index version 2 forces a rebuild), lessons, the brief catalog, current decisions,
+  own/cross results and «sin verificar». `check` flags a `cliente:X` page whose `aplica_a`
+  names another client's project and a `transferible` page whose title or tags name a client.
+  `memory_lesson` takes `scope`.
+- Typed ontology in the wiki, not in the code: `wiki/_schema.json` declares the page types
+  (each with its `dir`, required fields and enums), a `scope` rule, relations between pages
+  (`aplica_a: [slug, …]` must name existing pages of the allowed types) and conditional rules.
+  Without the file, a minimal default schema applies: the four usual types, `title` required,
+  no `scope`, no relations.
+- `memory-boost check PATH… | --all [--json]`: pure validator (stdlib, no LLM), one line per
+  error `<page>: <field>: <problem> (expected: …)`, exit 1 on errors. `memory-boost hook
+  post-write` runs it as a PostToolUse hook on Write/Edit of a wiki page and returns the exact
+  errors on stderr with exit 2, so the agent fixes the page in the same turn. `memory_lesson`
+  validates too and undoes a rejected write.
+- Staging queue for non-interactive agents: with `MEMORY_BOOST_STAGING_AGENT=<agent>`, lessons go
+  to `wiki/staging/<agent>/`. `memory-boost staging list` shows the queue; `staging merge
+  [--dry-run]` validates each page as if it were already at its destination and moves it there
+  (occupied destination → `<slug>.md.conflict`, invalid → `<slug>.md.errors`, nothing is
+  overwritten). The brief shows how many pages are waiting.
+- Brief: the project's accepted decisions and open questions (`decisions/` with
+  `status: accepted`, `preguntas/` with `status: abierta`) are injected with a line asking the
+  agent to check its plan against them. A per-project `"brief": {"<project>": {"budget": N}}` in
+  `_schema.json` sets the budget when `memory_brief` gets none.
 - `drift` and recall freshness: an explicit `status:` on a decision now wins over
   superseded-sounding words in its prose ("ya no aplica", "desactualizada"), which raised
   false `decision-superseded-orphan` findings.

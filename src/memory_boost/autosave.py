@@ -105,7 +105,8 @@ def read_delta(transcript: Path, offset: int, cwd: str) -> tuple[dict, int]:
                 elif b.get("name") == "Bash":
                     m = COMMIT_MSG.search(inp.get("command", ""))
                     if m:
-                        facts["commits"].append(next(g for g in m.groups() if g).strip().splitlines()[0][:PROMPT_CAP])
+                        msg = next(g for g in m.groups() if g).strip().splitlines()[0]
+                        facts["commits"].append(msg[:PROMPT_CAP])
     return facts, offset + end
 
 

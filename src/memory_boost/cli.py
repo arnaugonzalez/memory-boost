@@ -31,6 +31,7 @@ examples:
   memory-boost recall "retry jobs" --json     full-text search, machine-readable
   memory-boost lessons --project acme-api     lessons from *other* projects that apply here
   memory-boost page queue-in-postgres         print a page; exit 1 if it does not exist
+  memory-boost check --all                    validate every wiki page against wiki/_schema.json
   memory-boost serve --http --port 8765       MCP over streamable HTTP at http://127.0.0.1:8765/mcp
 
 exit codes: 0 ok · 1 not found / nothing to read · 2 usage or invalid input
@@ -89,8 +90,85 @@ def session_start_payload(event: dict) -> str | None:
     return text
 
 
+SCHEMA_REJECT = ("memory-boost: la página no cumple el esquema (wiki/_schema.json). "
+                 "Corrige y vuelve a escribir:")
+CHECK_SKIP_FILES = ("log.md", "log-archive.md", "index.md")
+
+
+def _checkable(path: Path, wiki: Path) -> bool:
+    """A wiki page `check` validates: .md inside a type folder (root files such as
+    SCHEMA.md or log.md are docs, not pages), not in staging/, no `_*` part."""
+    try:
+        parts = path.relative_to(wiki).parts
+    except ValueError:
+        return path.suffix == ".md"  # outside the wiki: the caller asked for it explicitly
+    if len(parts) < 2 or path.suffix != ".md" or parts[0] == "staging" or path.name in CHECK_SKIP_FILES:
+        return False
+    return not any(part.startswith("_") for part in parts)
+
+
+def check_paths(paths: list[Path], wiki: Path) -> tuple[list[str], int]:
+    """(errors, pages checked) for `paths` (files or directories) against the wiki schema."""
+    from memory_boost import schema
+    sch = schema.load_schema(wiki)
+    files: list[Path] = []
+    for p in paths:
+        if p.is_dir():
+            files += [f for f in sorted(p.rglob("*.md")) if _checkable(f, wiki)]
+        else:
+            files.append(p)
+    clients = schema.client_index(sch, wiki)  # once per call: every page reuses it
+    errors = [e for f in files for e in schema.check_page(f, sch, wiki, clients)]
+    return errors, len(files)
+
+
+def cmd_check(args):
+    wiki = core.wiki_dir().resolve()
+    if args.all:
+        paths = [wiki]
+    elif args.paths:
+        paths = [Path(p).expanduser().resolve() for p in args.paths]
+    else:
+        raise ValueError("nothing to check: give page paths or --all")
+    errors, checked = check_paths(paths, wiki)
+    if args.json:
+        _json_out({"errors": errors, "checked": checked})
+    else:
+        for e in errors:
+            print(e)
+    if errors:
+        sys.exit(EXIT_NOT_FOUND)
+
+
+def post_write_errors(event: dict) -> list[str]:
+    """Schema errors of the page a Write/Edit just touched; [] if it is not a checkable wiki page."""
+    raw = (event.get("tool_input") or {}).get("file_path")
+    if not raw:
+        return []
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path(event.get("cwd") or Path.cwd()) / path
+    path, wiki = path.resolve(), core.wiki_dir().resolve()
+    if not path.is_relative_to(wiki) or not path.is_file() or not _checkable(path, wiki):
+        return []
+    return check_paths([path], wiki)[0]
+
+
 def cmd_hook(args):
     # A hook must never block or break the session: any failure -> no output, exit 0.
+    if args.event == "post-write":
+        try:
+            event = json.loads(sys.stdin.read() or "{}")
+            if not isinstance(event, dict):
+                raise ValueError("hook payload is not a JSON object")
+            errors = post_write_errors(event)
+        except Exception as e:  # noqa: BLE001 — our own bug must not block the agent's work
+            print(f"memory-boost hook post-write: aviso, no se pudo validar ({e})", file=sys.stderr)
+            return
+        if errors:
+            print("\n".join([SCHEMA_REJECT, *errors]), file=sys.stderr)
+            sys.exit(EXIT_USAGE)
+        return
     try:
         raw = sys.stdin.read()
         try:
@@ -365,8 +443,45 @@ def cmd_lesson(args):
     body = args.body if args.body != "-" else sys.stdin.read()
     p = lessons.save_lesson(args.name, args.title, args.applies_when.split(","), body,
                             learned_on=args.learned_on, cue=args.cue, evidence=args.evidence,
-                            confidence=args.confidence)
+                            confidence=args.confidence, scope=args.scope)
     print(f"lesson saved: {p}")
+
+
+def cmd_question(args):
+    if args.action == "open":
+        missing = [f"--{n}" for n in ("project", "title", "decide") if not getattr(args, n)]
+        if missing:
+            raise ValueError(f"question open needs {', '.join(missing)}")
+        body = sys.stdin.read() if args.body == "-" else (args.body or "")
+        opciones = [o.strip() for o in (args.opciones or "").split("||") if o.strip()]
+        p = core.save_question(args.project, args.title, args.decide, opciones=opciones or None,
+                               postura=args.postura, body=body, scope=args.scope)
+        print(f"question opened: {p}")
+        return
+    if not args.slug:
+        raise ValueError("question close needs --slug")
+    p = core.close_question(args.slug, status=args.status or "respondida", resuelta_por=args.resuelta_por)
+    print(f"question closed: {p}")
+
+
+def cmd_offer(args):
+    if args.action == "drafts":
+        drafts = core.offer_drafts(apply=args.apply)
+        if args.json:
+            _json_out({"applied": args.apply, "drafts": drafts})
+        else:
+            print(core.format_offer_drafts(drafts, args.apply), end="")
+        return
+    if args.apply:
+        raise ValueError("--apply only applies to 'offer drafts'")
+    missing = [f"--{n}" for n in ("project", "cliente", "title", "status") if not getattr(args, n)]
+    if missing:
+        raise ValueError(f"offer needs {', '.join(missing)}")
+    body = sys.stdin.read() if args.body == "-" else (args.body or "")
+    p = core.save_offer(args.project, args.cliente, args.title, args.status, importe=args.importe,
+                        moneda=args.moneda, resultado=args.resultado, evidencia=args.evidencia,
+                        aprendizaje=args.aprendizaje, body=body)
+    print(f"offer saved: {p}")
 
 
 def cmd_friction(args):
@@ -380,13 +495,34 @@ def cmd_friction(args):
 
 def cmd_reflect(args):
     from memory_boost import reflect
-    res = reflect.reflect_candidates(since=_since(args.since), min_sessions=args.min_sessions, min_projects=args.min_projects)
+    res = reflect.reflect_candidates(since=_since(args.since), min_sessions=args.min_sessions,
+                                     min_projects=args.min_projects)
     if args.apply:
         reflect.apply_candidates(res)
     if args.json:
         _json_out(res)
     else:
         print(reflect.format_reflection(res), end="")
+
+
+def cmd_staging(args):
+    from memory_boost import staging
+    if args.action == "merge":
+        res = staging.merge(dry_run=args.dry_run)
+        if args.json:
+            _json_out(res)
+        else:
+            print(staging.format_merge(res), end="")
+        if res["rejected"] or res["conflicts"]:
+            sys.exit(EXIT_NOT_FOUND)
+        return
+    if args.dry_run:
+        raise ValueError("--dry-run only applies to 'staging merge'")
+    items = staging.list_pending()
+    if args.json:
+        _json_out(items)
+    else:
+        print(staging.format_list(items), end="")
 
 
 def cmd_serve(args):
@@ -426,16 +562,25 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_serve)
 
     s = sub.add_parser("hook", help="harness hook entry point (reads the event JSON on stdin)")
-    s.add_argument("event", choices=["session-start", "stop", "pre-compact", "session-end"],
-                   help="stop/pre-compact/session-end write an automatic checkpoint from the transcript (no LLM)")
+    s.add_argument("event", choices=["session-start", "stop", "pre-compact", "session-end", "post-write"],
+                   help="stop/pre-compact/session-end write an automatic checkpoint from the transcript (no LLM); "
+                        "post-write validates a written wiki page (exit 2 + errors on stderr)")
     s.add_argument("--format", choices=["claude", "text"], default="claude",
                    help="claude = hookSpecificOutput envelope; text = plain context")
     s.set_defaults(func=cmd_hook)
 
+    s = sub.add_parser("check", help="validate wiki pages against wiki/_schema.json (exit 1 on errors)")
+    s.add_argument("paths", nargs="*", metavar="PATH", help="page files or directories to validate")
+    s.add_argument("--all", action="store_true",
+                   help="the whole wiki (skips log.md, index.md, staging/ and _* files)")
+    s.add_argument("--json", action="store_true", help='{"errors": [...], "checked": N} (with version)')
+    s.set_defaults(func=cmd_check)
+
     s = sub.add_parser("brief", help="orientation for a project or directory (what the hook injects)")
     s.add_argument("--project", default=None, help="project slug; default: resolve from --cwd")
     s.add_argument("--cwd", default=None, help="directory to resolve the project from (default: .)")
-    s.add_argument("--budget", type=int, default=1200, help="approximate size in characters")
+    s.add_argument("--budget", type=int, default=None,
+                   help="approximate size in characters (default: wiki/_schema.json \"brief\" or 1200)")
     _json_flag(s)
     s.set_defaults(func=cmd_brief)
 
@@ -559,7 +704,43 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--evidence", default=None, help="the observed contrast it rests on")
     s.add_argument("--confidence", default=None, choices=("high", "medium", "low"),
                    help="only with --evidence")
+    s.add_argument("--scope", default="transferible",
+                   help="transferible | personal | cliente:<slug> (default: transferible)")
     s.set_defaults(func=cmd_lesson)
+
+    s = sub.add_parser("question",
+                       help="open or close a question (wiki/preguntas/; type pregunta in _schema.json)")
+    s.add_argument("action", choices=("open", "close"))
+    s.add_argument("--project", default=None, help="open: project slug")
+    s.add_argument("--title", default=None, help="open: the question, one line")
+    s.add_argument("--decide", default=None, help="open: who answers (e.g. user | agent | client)")
+    s.add_argument("--opciones", default=None, help="open: options split by '||' (optional)")
+    s.add_argument("--postura", default=None, help="open: the agent's current leaning (optional)")
+    s.add_argument("--body", default=None, help="open: markdown body, or - for stdin")
+    s.add_argument("--scope", default=None, help="open: default the project's scope")
+    s.add_argument("--slug", default=None, help="close: the question's slug")
+    s.add_argument("--status", default=None, choices=core.QUESTION_CLOSE_STATUSES,
+                   help="close: respondida (default) | descartada")
+    s.add_argument("--resuelta-por", default=None, help="close: decision slug that answers it")
+    s.set_defaults(func=cmd_question)
+
+    s = sub.add_parser("offer",
+                       help="record an offer (wiki/ofertas/), or 'offer drafts' from money/quote events")
+    s.add_argument("action", nargs="?", choices=("save", "drafts"), default="save",
+                   help="save (default): write one offer; drafts: propose offers from events (dry-run)")
+    s.add_argument("--project", default=None)
+    s.add_argument("--cliente", default=None, help="client slug (scope cliente:<slug>)")
+    s.add_argument("--title", default=None)
+    s.add_argument("--status", default=None, help="e.g. borrador | enviada | aceptada | rechazada | caducada")
+    s.add_argument("--importe", type=float, default=None)
+    s.add_argument("--moneda", default="EUR")
+    s.add_argument("--resultado", default=None)
+    s.add_argument("--evidencia", default=None)
+    s.add_argument("--aprendizaje", default=None)
+    s.add_argument("--body", default=None, help="markdown body, or - for stdin")
+    s.add_argument("--apply", action="store_true", help="drafts: write them into wiki/staging/drafts/")
+    _json_flag(s)
+    s.set_defaults(func=cmd_offer)
 
     s = sub.add_parser("friction", help="setup friction logged by sessions, grouped by cause")
     s.add_argument("--since", default="7d", help="window, e.g. 7d, 30d (default 7d)")
@@ -568,13 +749,21 @@ def build_parser() -> argparse.ArgumentParser:
     _json_flag(s)
     s.set_defaults(func=cmd_friction)
 
-    s = sub.add_parser("reflect", help="distill recurring friction/drops into lesson drafts (dry-run by default)")
+    s = sub.add_parser("reflect",
+                       help="distill recurring friction/drops into lesson drafts (dry-run by default)")
     s.add_argument("--since", default=None, help="window, e.g. 14d, 30d")
     s.add_argument("--min-projects", type=int, default=2, help="min affected projects (default 2)")
     s.add_argument("--min-sessions", type=int, default=2, help="min sessions with fix (default 2)")
     s.add_argument("--apply", action="store_true", help="write lesson drafts into wiki/concepts/")
     _json_flag(s)
     s.set_defaults(func=cmd_reflect)
+
+    s = sub.add_parser("staging", help="queue of non-interactive agents' pages (wiki/staging/<agent>/)")
+    s.add_argument("action", choices=("list", "merge"),
+                   help="list: pending pages; merge: validate and move them into the wiki")
+    s.add_argument("--dry-run", action="store_true", help="merge: report only, move/write nothing")
+    _json_flag(s)
+    s.set_defaults(func=cmd_staging)
 
     s = sub.add_parser("index", help="refresh the search index (automatic on recall)")
     s.add_argument("--rebuild", action="store_true", help="drop and rebuild from scratch")
