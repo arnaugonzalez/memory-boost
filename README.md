@@ -30,6 +30,11 @@ Think of it as a code review for what your agents remember and a fitness tracker
 with them. Mostly the fitness tracker: `mine` told me my most-failed command was `cd`. Sixty-nine
 times.
 
+**No telemetry, no LLM in the background.** Everything stays as markdown and JSONL on your disk.
+memory-boost makes no network calls of its own: the only optional one goes to a local Ollama
+(`MEMORY_BOOST_SEMANTIC=1`, `localhost:11434` by default). Checkpoints and reports are
+deterministic, and the only model reading your memory is the agent you already run.
+
 ## What it answers
 
 | You wonder… | memory-boost answers |
@@ -49,9 +54,9 @@ tells it how to install memory-boost, seed a wiki and run the reports for you.
 No install needed; the wiki lands in `~/.local/share/memory-boost`:
 
 ```bash
-uvx memory-boost==0.2.1 init --example   # sample wiki with five kinds of rot + four synthetic transcripts
-uvx memory-boost==0.2.1 drift            # what in that memory is stale, orphaned or never written down
-uvx memory-boost==0.2.1 mine             # now on your real ~/.claude/projects: aggregates only
+uvx memory-boost==0.2.2 init --example   # sample wiki with five kinds of rot + four synthetic transcripts
+uvx memory-boost==0.2.2 drift            # what in that memory is stale, orphaned or never written down
+uvx memory-boost==0.2.2 mine             # now on your real ~/.claude/projects: aggregates only
 ```
 
 To keep it in Claude Code, install the plugin. It brings the MCP server, the session-start
@@ -62,16 +67,16 @@ brief and the skills in one step; it only needs [uv](https://docs.astral.sh/uv/)
 /plugin install memory-boost@memory-boost
 ```
 
-Other agents, or the CLI on its own: `uv tool install memory-boost==0.2.1` (or
-`pipx install memory-boost==0.2.1`). Or let your agent do it: see [Install from your agent](#install-from-your-agent).
+Other agents, or the CLI on its own: `uv tool install memory-boost==0.2.2` (or
+`pipx install memory-boost==0.2.2`). Or let your agent do it: see [Install from your agent](#install-from-your-agent).
 
 ## Install from your agent
 
 Paste this into Claude Code, Codex, Cline or Cursor:
 
-> Install memory-boost 0.2.1 by following
+> Install memory-boost 0.2.2 by following
 > https://github.com/arnaugonzalez/memory-boost/blob/main/llms-install.md : install the CLI with
-> `uv tool install memory-boost==0.2.1`, run `memory-boost init`, register `memory-boost serve`
+> `uv tool install memory-boost==0.2.2`, run `memory-boost init`, register `memory-boost serve`
 > as a stdio MCP server named `memory`, check that it answers with nine `memory_*` tools, then run
 > `memory-boost drift` and show me the output. Ask me before writing outside the memory home
 > (`~/.local/share/memory-boost`) or editing any global agent config.
@@ -189,7 +194,7 @@ post-compact re-injection has something to show even if the agent never called `
 Skills: `/memory-boost` (router: when to run what), `/save-session`, `/restore-session`,
 `/retro`. The plugin installs them as `/memory-boost:retro` and so on; without it, copy
 `skills/*` into `~/.claude/skills/`. The first session after installing the plugin takes a few
-extra seconds while uv fetches `memory-boost==0.2.1` and its dependencies from PyPI (the only
+extra seconds while uv fetches `memory-boost==0.2.2` and its dependencies from PyPI (the only
 network access the plugin makes); later sessions start in about 0.2 s.
 
 CLI contract for agents: data on stdout, errors on stderr with a `fix:` line, `--json` on every
@@ -248,7 +253,7 @@ Off by default: `memory_recall` is full-text only and the base install stays one
 To also match paraphrases and other languages, run a local embedding model:
 
 ```bash
-pip install "memory-boost[semantic]==0.2.1"   # adds sqlite-vec
+pip install "memory-boost[semantic]==0.2.2"   # adds sqlite-vec
 ollama pull embeddinggemma
 export MEMORY_BOOST_SEMANTIC=1
 memory-boost index                       # embeds the wiki once; later runs embed only changes

@@ -8,8 +8,8 @@ set it up or run it for them) and **Develop** (you are changing this repo).
 ## Use: run memory-boost for a person
 
 ```bash
-uv tool install memory-boost==0.2.1        # or: pipx install memory-boost==0.2.1
-memory-boost --version                     # expect: memory-boost 0.2.1
+uv tool install memory-boost==0.2.2        # or: pipx install memory-boost==0.2.2
+memory-boost --version                     # expect: memory-boost 0.2.2
 memory-boost init --example                # sample wiki + synthetic transcripts (empty home only)
 memory-boost drift                         # what in the wiki is stale, orphaned or never written down
 memory-boost mine                          # digest of the person's real ~/.claude/projects (aggregates only)

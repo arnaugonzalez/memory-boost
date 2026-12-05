@@ -1,6 +1,6 @@
 {
   "name": "memory-boost",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Markdown memory your coding agent reads and writes over MCP, with drift reports that flag stale decisions and local digests of your own sessions. Everything stays in a local folder.",
   "author": {
     "name": "Arnau González",
@@ -22,7 +22,7 @@
       "command": "uvx",
       "args": [
         "--quiet",
-        "memory-boost==0.2.1",
+        "memory-boost==0.2.2",
         "serve"
       ]
     }
@@ -33,7 +33,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uvx --quiet memory-boost==0.2.1 hook session-start",
+            "command": "uvx --quiet memory-boost==0.2.2 hook session-start",
             "timeout": 120
           }
         ]
@@ -44,7 +44,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uvx --quiet memory-boost==0.2.1 hook stop",
+            "command": "uvx --quiet memory-boost==0.2.2 hook stop",
             "timeout": 10
           }
         ]
@@ -55,7 +55,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uvx --quiet memory-boost==0.2.1 hook pre-compact",
+            "command": "uvx --quiet memory-boost==0.2.2 hook pre-compact",
             "timeout": 20
           }
         ]

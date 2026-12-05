@@ -97,10 +97,10 @@ def cmd_hook(args):
             event = json.loads(raw) if raw.strip() else {}
         except json.JSONDecodeError as e:
             raise ValueError(f"invalid hook payload (expected the harness event JSON): {e}") from e
-        if args.event in ("stop", "pre-compact"):
+        if args.event in ("stop", "pre-compact", "session-end"):
             from memory_boost import autosave
             autosave.autosave(event, args.event)
-            return  # Stop/PreCompact stdout is parsed by the harness: print nothing
+            return  # Stop/PreCompact/SessionEnd stdout is parsed by the harness: print nothing
         text = session_start_payload(event)
     except Exception as e:  # noqa: BLE001 — logged to stderr, never raised into the harness
         print(f"memory-boost hook: {e}", file=sys.stderr)
@@ -297,6 +297,28 @@ def cmd_drift(args):
         print(drift.format_report(report), end="")
 
 
+def cmd_board(args):
+    from memory_boost import board
+    if not core.wiki_dir().is_dir():
+        _fail(f"wiki directory {core.wiki_dir()} does not exist", fix="memory-boost init --example")
+    rows = board.sort_rows(board.compute_board(), args.sort)
+    if args.pending and (args.json or args.plain or not sys.stdout.isatty()):
+        items = board.rank_pending(rows, limit=args.limit, per_project=args.per_project)
+        if args.json:
+            _json_out(items)
+        else:
+            print(board.format_pending(items), end="")
+    elif args.json:
+        _json_out(rows)
+    elif args.line:
+        print(board.format_line(rows))
+    elif args.plain or not sys.stdout.isatty():
+        print(board.format_plain(rows, args.limit), end="")
+    elif msg := board.run_tui(rows, args.sort, args.cmd, pending=args.pending, review=args.review,
+                              execute=args.execute):
+        print(msg)
+
+
 def _since(window: str | None) -> str | None:
     """'7d' -> the ISO date 7 days before today; None stays None."""
     if not window:
@@ -404,8 +426,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_serve)
 
     s = sub.add_parser("hook", help="harness hook entry point (reads the event JSON on stdin)")
-    s.add_argument("event", choices=["session-start", "stop", "pre-compact"],
-                   help="stop/pre-compact write an automatic checkpoint from the transcript (no LLM)")
+    s.add_argument("event", choices=["session-start", "stop", "pre-compact", "session-end"],
+                   help="stop/pre-compact/session-end write an automatic checkpoint from the transcript (no LLM)")
     s.add_argument("--format", choices=["claude", "text"], default="claude",
                    help="claude = hookSpecificOutput envelope; text = plain context")
     s.set_defaults(func=cmd_hook)
@@ -494,6 +516,23 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--project", default=None, help="only this project's findings, as bullet lines")
     _json_flag(s)
     s.set_defaults(func=cmd_drift)
+
+    s = sub.add_parser("board", help="every project ranked by focus, recency or priority (TUI)")
+    s.add_argument("--sort", choices=("focus", "recent", "priority"), default="focus")
+    s.add_argument("--plain", action="store_true", help="print a table instead of the TUI")
+    s.add_argument("--line", action="store_true", help="one line for a status bar")
+    s.add_argument("--limit", type=int, default=15, help="rows in --plain")
+    s.add_argument("--cmd", default="claude", help="command Enter runs in the project's repo")
+    s.add_argument("--pending", action="store_true",
+                   help="open pending items of every project, ranked (TUI opens on that view)")
+    s.add_argument("--review", metavar="CMD",
+                   help="P in the pending view runs CMD <selection.json> in a new herdr tab")
+    s.add_argument("--execute", metavar="CMD",
+                   help="E in the pending view runs CMD <selection.json> with the agent-owned items picked")
+    s.add_argument("--per-project", type=int, default=3,
+                   help="max items per project with --pending (0 = all)")
+    _json_flag(s)
+    s.set_defaults(func=cmd_board)
 
     s = sub.add_parser("mine", help="digest of your local agent transcripts (aggregates only)")
     s.add_argument("--root", action="append", default=None,

@@ -165,3 +165,18 @@ def test_turns_zero_means_time_only(home, tmp_path, monkeypatch):
     assert autosave.autosave(_event(tmp_path, t), "stop") is not None
     _write(t, [_rec("user", p) for p in ("b", "c", "d", "e", "f")])
     assert autosave.autosave(_event(tmp_path, t), "stop") is None
+
+
+def test_session_end_closes_checkpoint_and_updates_log(home, tmp_path, monkeypatch):
+    monkeypatch.delenv("MEMORY_BOOST_AUTOSAVE_LOG", raising=False)
+    monkeypatch.delenv("MEMORY_BOOST_AUTOSAVE_PUSH", raising=False)
+    t = tmp_path / "t.jsonl"
+    ev = _event(tmp_path, t)
+    assert autosave.autosave(ev, "session-end") is None  # vacío sin trabajo previo: no ruido
+    _write(t, [_rec("user", "finish session"), _tool("Edit", file_path=str(tmp_path / "acme-api" / "x.py"))])
+    assert autosave.autosave(ev, "stop") is not None
+    ck = autosave.autosave(ev, "session-end")  # cierra incluso sin bytes nuevos tras el último stop
+    assert ck is not None and ck["status"] == "done" and ck["auto"]["trigger"] == "session-end"
+    log_text = (core.wiki_dir() / "log.md").read_text(encoding="utf-8")
+    assert "Auto-session: s1" in log_text and "finish session" in log_text
+    assert cli.build_parser().parse_args(["hook", "session-end"]).event == "session-end"

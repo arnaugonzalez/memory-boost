@@ -118,8 +118,8 @@ def _merge(old: list, new: list, cap: int = LIST_CAP) -> list:
 
 
 def autosave(event: dict, trigger: str) -> dict | None:
-    """Write the auto part of this session's checkpoint. `trigger` is "stop" or
-    "pre-compact". Returns the checkpoint written, or None when skipped."""
+    """Write the auto part of this session's checkpoint. `trigger` is "stop",
+    "pre-compact" or "session-end". Returns the checkpoint written, or None when skipped."""
     sid, tpath = event.get("session_id"), event.get("transcript_path")
     cwd = event.get("cwd") or str(Path.cwd())
     project = core.resolve_project(cwd)
@@ -145,6 +145,9 @@ def autosave(event: dict, trigger: str) -> dict | None:
         if elapsed < _env_int("MEMORY_BOOST_AUTOSAVE_SECS", 600) and not (
                 0 < turns_due <= len(prompts)):
             return None
+    elif trigger == "session-end":
+        if not prev and not changed:
+            return None
     elif prev and not changed:
         return None
 
@@ -160,16 +163,18 @@ def autosave(event: dict, trigger: str) -> dict | None:
     }
     if prev:
         ckpt = dict(prev, auto=auto, updated=auto["at"],
+                    status="done" if trigger == "session-end" else prev.get("status", "active"),
                     files=sorted(set(prev.get("files", [])) | set(facts["files"])))
     else:
         ckpt = {
             "project": core.norm_project(project), "session_id": sid, "agent": "auto-hook",
-            "created": auto["at"], "updated": auto["at"], "status": "active",
+            "created": auto["at"], "updated": auto["at"],
+            "status": "done" if trigger == "session-end" else "active",
             "task": auto["request"] or "(auto checkpoint)", "done": [], "next": "",
             "files": sorted(set(facts["files"])), "notes": [], "plan_ref": None, "auto": auto,
         }
     core.write_checkpoint(project, sid, ckpt)
-    if os.environ.get("MEMORY_BOOST_AUTOSAVE_LOG") == "1":
+    if trigger == "session-end" or os.environ.get("MEMORY_BOOST_AUTOSAVE_LOG") == "1":
         core.upsert_session_log(ckpt["project"], sid, _log_bullets(ckpt))
         _push()
     return ckpt
