@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import time
+from pathlib import Path
 
 import pytest
 
@@ -380,7 +381,8 @@ def test_brief_cross_block_toggles(home):
 def test_brief_cross_shows_own_results_apart(home):
     _schema_with_brief(home, {"acme-api": {"cross": True}})
     _result_page(home, "decisions", "propia-mal", project="acme-api", scope="personal", created="2026-08-01")
-    _result_page(home, "decisions", "propia-bien", project="acme-api", resultado="acertada", created="2026-09-01")
+    _result_page(home, "decisions", "propia-bien", project="acme-api", resultado="acertada",
+                 created="2026-09-01")
     text = core.brief("acme-api")["text"]
     own = text.split("### acme-api — lo que ya salió bien o mal\n")[1].split("\n\n")[0]
     assert own.splitlines()[:2] == [
@@ -469,7 +471,9 @@ def test_brief_cross_scopes_from_schema(home):
 def test_brief_index_slice_is_smaller_with_project(home):
     for i in range(60):
         _decision(home, f"decision-de-indice-largo-{i:02d}", "rejected")
-    idx = lambda text: text.split("### Index\n")[1].split("\n\n")[0]
+    def idx(text):
+        return text.split("### Index\n")[1].split("\n\n")[0]
+
     with_project = idx(core.brief("acme-api")["text"])
     without = idx(core.brief(None)["text"])
     assert len(with_project) <= 1200 * 3 // 12 + 60 < len(without)
@@ -655,3 +659,129 @@ def test_save_and_shelf_write_pages_valid_with_required_scope(home):
     text = (wiki / out["page"]).read_text(encoding="utf-8")
     assert schema.check_page(wiki / out["page"], sch, wiki) == []
     assert "type: concept" in text and "scope: personal" in text and "created: 2026-01-01" in text
+
+
+# --- preguntas y ofertas nacen por tool/CLI (save_question, close_question, save_offer) ---------
+
+ONTO_QO = {
+    "version": 1, "scope": {"required": False},
+    "types": {
+        "project": {"dir": "projects", "required": ["title"]},
+        "decision": {"dir": "decisions", "required": ["title"]},
+        "concept": {"dir": "concepts", "required": ["title"]},
+        "context": {"dir": "context", "required": ["title"]},
+        "pregunta": {"dir": "preguntas",
+                     "required": ["title", "created", "type", "scope", "project", "status", "decide"],
+                     "enums": {"status": ["abierta", "respondida", "descartada"],
+                               "decide": ["user", "agent", "client"]}},
+        "oferta": {"dir": "ofertas",
+                   "required": ["title", "created", "type", "scope", "cliente", "status", "project"],
+                   "enums": {"status": ["borrador", "enviada", "aceptada", "rechazada", "caducada"]}},
+    },
+    "relations": {"resuelta_por": {"to": ["decision"]}}, "rules": [],
+}
+
+
+def _onto(home):
+    (home / "wiki/_schema.json").write_text(json.dumps(ONTO_QO), encoding="utf-8")
+    _set_scope(home, "acme-api", "personal")
+
+
+def test_save_question_opens_valid_page_and_reaches_brief(home):
+    from memory_boost import schema
+    _onto(home)
+    p = core.save_question("acme-api", "¿Monorepo: sí o no?", "user", postura="sí, por CI # simple")
+    assert p == home / "wiki/preguntas/monorepo-si-o-no.md"
+    meta, _ = core.parse_frontmatter(p.read_text())
+    assert (meta["status"], meta["scope"], meta["project"], meta["decide"]) == \
+        ("abierta", "personal", "acme-api", "user")
+    assert schema.check_page(p, schema.load_schema(home / "wiki"), home / "wiki") == []
+    text = core.brief("acme-api")["text"]
+    assert '¿Monorepo: sí o no? (decide: user; opciones: 0) → memory_page("monorepo-si-o-no")' in text
+    with pytest.raises(ValueError, match="already exists"):
+        core.save_question("acme-api", "¿Monorepo: sí o no?", "user")
+
+
+def test_save_question_invalid_is_not_written(home):
+    _onto(home)
+    with pytest.raises(ValueError, match="decide"):
+        core.save_question("acme-api", "¿Quién?", "nadie")
+    assert not (home / "wiki/preguntas/quien.md").exists()
+
+
+def test_close_question_and_it_leaves_the_brief(home):
+    _onto(home)
+    _decision(home, "usar-monorepo", "accepted")
+    core.save_question("acme-api", "¿Monorepo?", "user", opciones=["sí", "no, dos repos"])
+    p = core.close_question("monorepo", resuelta_por="usar-monorepo")
+    meta, _ = core.parse_frontmatter(p.read_text())
+    assert (meta["status"], meta["resuelta_por"], meta["updated"]) == \
+        ("respondida", "usar-monorepo", "2026-09-24")
+    assert "¿Monorepo?" not in core.brief("acme-api")["text"]
+    with pytest.raises(ValueError, match="no existe"):
+        core.close_question("monorepo", status="descartada", resuelta_por="no-hay")
+    assert core.parse_frontmatter(p.read_text())[0]["status"] == "respondida"  # undone
+    with pytest.raises(ValueError, match="invalid status"):
+        core.close_question("monorepo", status="abierta")
+
+
+def test_question_without_type_in_schema_fails_clearly(home):
+    with pytest.raises(ValueError, match="no declara el tipo 'pregunta'"):
+        core.save_question("acme-api", "¿X?", "user")
+
+
+def test_question_goes_to_staging_with_agent(home, monkeypatch):
+    _onto(home)
+    monkeypatch.setenv("MEMORY_BOOST_STAGING_AGENT", "bot")
+    p = core.save_question("acme-api", "¿Staging?", "agent")
+    assert p == home / "wiki/staging/bot/staging.md"
+    assert not (home / "wiki/preguntas").exists()
+
+
+def test_save_offer_valid_and_update_keeps_created(home):
+    from memory_boost import schema
+    _onto(home)
+    p = core.save_offer("acme-api", "mr-inmo", "Web MR: fase 1", "enviada", importe=1250.5,
+                        body="Alcance: landing.")
+    meta, body = core.parse_frontmatter(p.read_text())
+    assert p == home / "wiki/ofertas/web-mr-fase-1.md"
+    assert (meta["scope"], meta["cliente"], meta["importe"], meta["moneda"]) == \
+        ("cliente:mr-inmo", "mr-inmo", "1250.5", "EUR")
+    assert 'title: "Web MR: fase 1"' in p.read_text()
+    assert schema.check_page(p, schema.load_schema(home / "wiki"), home / "wiki") == []
+    p2 = core.save_offer("acme-api", "mr-inmo", "Web MR: fase 1", "aceptada", importe=1250.5)
+    meta2, body2 = core.parse_frontmatter(p2.read_text())
+    assert (meta2["status"], meta2["created"]) == ("aceptada", meta["created"])
+    assert "Alcance: landing." in body2 and body2.count("# Web MR") == 1
+    with pytest.raises(ValueError, match="status"):
+        core.save_offer("acme-api", "mr-inmo", "Web MR: fase 1", "ganada")
+    assert core.parse_frontmatter(p.read_text())[0]["status"] == "aceptada"
+
+
+def _quote_event(project, amount, ref="docs/presupuesto-web.pdf", status="sent", orgs=None):
+    core.save_full(project, "presupuesto enviado", agent="test", orgs=orgs,
+                   money=[{"kind": "quote", "status": status, "ref": ref, "amount": amount,
+                           "currency": "EUR"},
+                          {"kind": "invoice", "status": "sent", "ref": "f.pdf", "amount": 9}])
+
+
+def test_offer_drafts_dry_run_apply_and_idempotent(home):
+    from memory_boost import staging
+    _onto(home)
+    _set_scope(home, "acme-api", "cliente:acme")
+    _quote_event("acme-api", 1200)
+    _quote_event("acme-api", 1200, status="accepted")   # same key: one draft, latest status
+    _quote_event("pixel-notes", 300, orgs=["org:Nova Labs"])
+    core.save_offer("acme-api", "acme", "Ya existe", "enviada", importe=999)
+    _quote_event("acme-api", 999)                        # an offer already has it
+    drafts = core.offer_drafts()
+    assert sorted((d["project"], d["cliente"], d["importe"], d["status"]) for d in drafts) == [
+        ("acme-api", "acme", "1200", "aceptada"), ("pixel-notes", "nova-labs", "300", "enviada")]
+    assert not (home / "wiki/staging/drafts").exists()   # dry-run writes nothing
+    written = core.offer_drafts(apply=True)
+    files = sorted((home / "wiki/staging/drafts").glob("*.md"))
+    assert [f.name for f in files] == sorted(Path(d["path"]).name for d in written) and len(files) == 2
+    assert core.offer_drafts() == [] and core.offer_drafts(apply=True) == []
+    assert sorted((home / "wiki/staging/drafts").glob("*.md")) == files
+    res = staging.merge(dry_run=True)
+    assert len(res["moved"]) == 2 and not res["rejected"]

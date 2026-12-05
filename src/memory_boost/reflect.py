@@ -68,8 +68,10 @@ def _collect_drops(since: str | None) -> list[dict]:
             g["sessions"].add(session)
             g["projects"].add(proj)
             g["last"] = max(g["last"], day)
-    ranked = sorted(groups.values(), key=lambda g: (len(g["sessions"]), len(g["projects"]), g["last"]), reverse=True)
-    return [{"pattern": g["pattern"], "sessions": len(g["sessions"]), "projects": sorted(g["projects"]), "last": g["last"]}
+    ranked = sorted(groups.values(), key=lambda g: (len(g["sessions"]), len(g["projects"]), g["last"]),
+                    reverse=True)
+    return [{"pattern": g["pattern"], "sessions": len(g["sessions"]), "projects": sorted(g["projects"]),
+             "last": g["last"]}
             for g in ranked]
 
 
@@ -89,7 +91,8 @@ def reflect_candidates(since: str | None = None, min_sessions: int = 2, min_proj
         if len(p["projects"]) < min_projects:
             # Repeated in one project: a fix for that project, not a lesson that travels.
             if has_fix:
-                project_fixes.append({"cause": p["cause"], "project": p["projects"][0] if p["projects"] else "?",
+                project_fixes.append({"cause": p["cause"],
+                                      "project": p["projects"][0] if p["projects"] else "?",
                                       "sessions": p["sessions"], "fix": p["fixes"][0]})
             continue
         cause = p["cause"]
@@ -104,7 +107,8 @@ def reflect_candidates(since: str | None = None, min_sessions: int = 2, min_proj
         seen_slugs.add(name)
         projs = [x for x in p["projects"] if x and x != "?"]
         applies = _tags_for_projects(projs) or ["general"]
-        body_lines = [f"Pattern observed in {p['sessions']} sessions across {', '.join(projs) or 'unknown'}: {cause}.", ""]
+        where = ", ".join(projs) or "unknown"
+        body_lines = [f"Pattern observed in {p['sessions']} sessions across {where}: {cause}.", ""]
         if p.get("examples"):
             body_lines.append("Observed friction:")
             body_lines.extend(f"- {ex}" for ex in p["examples"])
@@ -203,7 +207,8 @@ def format_reflection(res: dict) -> str:
         lines.append("")
     if res.get("project_fixes"):
         lines.append("Repeated in a single project (fix there, not a lesson):")
-        lines.extend(f"- {f['project']}: {f['cause']} ({f['sessions']} sessions) → {f['fix']}" for f in res["project_fixes"])
+        lines.extend(f"- {f['project']}: {f['cause']} ({f['sessions']} sessions) → {f['fix']}"
+                     for f in res["project_fixes"])
         lines.append("")
     if res.get("applied"):
         lines.append("Applied lessons:")

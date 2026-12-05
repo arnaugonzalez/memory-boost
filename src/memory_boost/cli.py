@@ -425,6 +425,43 @@ def cmd_lesson(args):
     print(f"lesson saved: {p}")
 
 
+def cmd_question(args):
+    if args.action == "open":
+        missing = [f"--{n}" for n in ("project", "title", "decide") if not getattr(args, n)]
+        if missing:
+            raise ValueError(f"question open needs {', '.join(missing)}")
+        body = sys.stdin.read() if args.body == "-" else (args.body or "")
+        opciones = [o.strip() for o in (args.opciones or "").split("||") if o.strip()]
+        p = core.save_question(args.project, args.title, args.decide, opciones=opciones or None,
+                               postura=args.postura, body=body, scope=args.scope)
+        print(f"question opened: {p}")
+        return
+    if not args.slug:
+        raise ValueError("question close needs --slug")
+    p = core.close_question(args.slug, status=args.status or "respondida", resuelta_por=args.resuelta_por)
+    print(f"question closed: {p}")
+
+
+def cmd_offer(args):
+    if args.action == "drafts":
+        drafts = core.offer_drafts(apply=args.apply)
+        if args.json:
+            _json_out({"applied": args.apply, "drafts": drafts})
+        else:
+            print(core.format_offer_drafts(drafts, args.apply), end="")
+        return
+    if args.apply:
+        raise ValueError("--apply only applies to 'offer drafts'")
+    missing = [f"--{n}" for n in ("project", "cliente", "title", "status") if not getattr(args, n)]
+    if missing:
+        raise ValueError(f"offer needs {', '.join(missing)}")
+    body = sys.stdin.read() if args.body == "-" else (args.body or "")
+    p = core.save_offer(args.project, args.cliente, args.title, args.status, importe=args.importe,
+                        moneda=args.moneda, resultado=args.resultado, evidencia=args.evidencia,
+                        aprendizaje=args.aprendizaje, body=body)
+    print(f"offer saved: {p}")
+
+
 def cmd_friction(args):
     from memory_boost import friction
     report = friction.report(since=_since(args.since), project=args.project, top=args.top)
@@ -436,7 +473,8 @@ def cmd_friction(args):
 
 def cmd_reflect(args):
     from memory_boost import reflect
-    res = reflect.reflect_candidates(since=_since(args.since), min_sessions=args.min_sessions, min_projects=args.min_projects)
+    res = reflect.reflect_candidates(since=_since(args.since), min_sessions=args.min_sessions,
+                                     min_projects=args.min_projects)
     if args.apply:
         reflect.apply_candidates(res)
     if args.json:
@@ -631,6 +669,40 @@ def build_parser() -> argparse.ArgumentParser:
                    help="transferible | personal | cliente:<slug> (default: transferible)")
     s.set_defaults(func=cmd_lesson)
 
+    s = sub.add_parser("question",
+                       help="open or close a question (wiki/preguntas/; type pregunta in _schema.json)")
+    s.add_argument("action", choices=("open", "close"))
+    s.add_argument("--project", default=None, help="open: project slug")
+    s.add_argument("--title", default=None, help="open: the question, one line")
+    s.add_argument("--decide", default=None, help="open: who answers (e.g. user | agent | client)")
+    s.add_argument("--opciones", default=None, help="open: options split by '||' (optional)")
+    s.add_argument("--postura", default=None, help="open: the agent's current leaning (optional)")
+    s.add_argument("--body", default=None, help="open: markdown body, or - for stdin")
+    s.add_argument("--scope", default=None, help="open: default the project's scope")
+    s.add_argument("--slug", default=None, help="close: the question's slug")
+    s.add_argument("--status", default=None, choices=core.QUESTION_CLOSE_STATUSES,
+                   help="close: respondida (default) | descartada")
+    s.add_argument("--resuelta-por", default=None, help="close: decision slug that answers it")
+    s.set_defaults(func=cmd_question)
+
+    s = sub.add_parser("offer",
+                       help="record an offer (wiki/ofertas/), or 'offer drafts' from money/quote events")
+    s.add_argument("action", nargs="?", choices=("save", "drafts"), default="save",
+                   help="save (default): write one offer; drafts: propose offers from events (dry-run)")
+    s.add_argument("--project", default=None)
+    s.add_argument("--cliente", default=None, help="client slug (scope cliente:<slug>)")
+    s.add_argument("--title", default=None)
+    s.add_argument("--status", default=None, help="e.g. borrador | enviada | aceptada | rechazada | caducada")
+    s.add_argument("--importe", type=float, default=None)
+    s.add_argument("--moneda", default="EUR")
+    s.add_argument("--resultado", default=None)
+    s.add_argument("--evidencia", default=None)
+    s.add_argument("--aprendizaje", default=None)
+    s.add_argument("--body", default=None, help="markdown body, or - for stdin")
+    s.add_argument("--apply", action="store_true", help="drafts: write them into wiki/staging/drafts/")
+    _json_flag(s)
+    s.set_defaults(func=cmd_offer)
+
     s = sub.add_parser("friction", help="setup friction logged by sessions, grouped by cause")
     s.add_argument("--since", default="7d", help="window, e.g. 7d, 30d (default 7d)")
     s.add_argument("--project", default=None, help="only this project")
@@ -638,7 +710,8 @@ def build_parser() -> argparse.ArgumentParser:
     _json_flag(s)
     s.set_defaults(func=cmd_friction)
 
-    s = sub.add_parser("reflect", help="distill recurring friction/drops into lesson drafts (dry-run by default)")
+    s = sub.add_parser("reflect",
+                       help="distill recurring friction/drops into lesson drafts (dry-run by default)")
     s.add_argument("--since", default=None, help="window, e.g. 14d, 30d")
     s.add_argument("--min-projects", type=int, default=2, help="min affected projects (default 2)")
     s.add_argument("--min-sessions", type=int, default=2, help="min sessions with fix (default 2)")

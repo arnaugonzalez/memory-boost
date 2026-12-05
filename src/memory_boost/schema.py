@@ -196,7 +196,9 @@ def check_page(path: Path, schema: dict, wiki: Path, clients: dict | None = None
                                   f"una clave por línea: salto de línea antes de '{g.group(1)}:'"))
                 break
         if _breaks_yaml(value.strip()):
-            errors.append(err(current, "valor sin comillas con ': ' o ' #' (rompe a los lectores YAML: jarnaul, bridge)",
+            errors.append(err(current,
+                              "valor sin comillas con ': ' o ' #' "
+                              "(rompe a los lectores YAML: jarnaul, bridge)",
                               'el valor entre comillas dobles: clave: "…"'))
 
     meta, _ = core.parse_frontmatter("---\n" + "\n".join(fm) + "\n---\n")

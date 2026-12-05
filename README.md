@@ -72,7 +72,7 @@ Paste this into Claude Code, Codex, Cline or Cursor:
 > Install memory-boost 0.2.1 by following
 > https://github.com/arnaugonzalez/memory-boost/blob/main/llms-install.md : install the CLI with
 > `uv tool install memory-boost==0.2.1`, run `memory-boost init`, register `memory-boost serve`
-> as a stdio MCP server named `memory`, check that it answers with nine `memory_*` tools, then run
+> as a stdio MCP server named `memory`, check that it answers with eleven `memory_*` tools, then run
 > `memory-boost drift` and show me the output. Ask me before writing outside the memory home
 > (`~/.local/share/memory-boost`) or editing any global agent config.
 
@@ -127,9 +127,10 @@ it needed a new tool: the data was already on disk. It needed a reader.
 ## What it is
 
 1. **A wiki you own.** `projects/*.md`, `decisions/*.md`, `concepts/*.md`, `log.md`. Plain
-   markdown; edit by hand, keep it in git. SQLite FTS5 index as a disposable cache. Nine MCP
+   markdown; edit by hand, keep it in git. SQLite FTS5 index as a disposable cache. Eleven MCP
    tools for any harness: `memory_brief`, `memory_recall`, `memory_page`, `memory_save`,
-   `memory_checkpoint`, `memory_resume`, `memory_drift`, `memory_lesson`, `memory_shelf`.
+   `memory_checkpoint`, `memory_resume`, `memory_drift`, `memory_lesson`, `memory_shelf`,
+   `memory_question`, `memory_offer`.
    `memory_shelf` (CLI: `memory-boost shelf "idea"`) appends a dated one-line idea to
    `concepts/idea-shelf.md` without the agent reading the page back.
 2. **Freshness as data.** Decisions carry `status:` and `review_by:`. Search results are tagged

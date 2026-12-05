@@ -180,6 +180,7 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
         return {}, text
     meta: dict = {}
     block: list[str] | None = None  # items of a block list (`key:` then `- x` lines)
+    key = ""
     for line in m.group(1).splitlines():
         item = line.strip()
         if block is not None and item.startswith("-"):
@@ -428,7 +429,8 @@ def refresh_index(force: bool = False) -> dict:
                     warnings.append(f"decision past review_by={review_by}: {path.name}")
         for c in chunks:
             conn.execute(
-                "INSERT OR REPLACE INTO docs(ref,path,kind,project,title,date,freshness,body,scope,resultado) "
+                "INSERT OR REPLACE INTO docs"
+                "(ref,path,kind,project,title,date,freshness,body,scope,resultado) "
                 "VALUES (:ref,:path,:kind,:project,:title,:date,:freshness,:body,:scope,:resultado)", c)
         conn.execute("INSERT OR REPLACE INTO files(path,mtime,content_hash) VALUES (?,?,?)",
                      (rel, mtime, h))
@@ -746,7 +748,8 @@ def _cross_lines(project: str, pages: list[tuple[str, dict]],
         scope = (meta.get("scope") or "").strip()
         if not _scope_ok(scope, caller_scope):
             continue
-        linked = {norm_project(x) for x in _fm_list(meta.get("aplica_a")) + _fm_list(meta.get("transferido_de"))}
+        linked = {norm_project(x)
+                  for x in _fm_list(meta.get("aplica_a")) + _fm_list(meta.get("transferido_de"))}
         if scope not in travel and project not in linked:
             continue
         origin = ", ".join(sorted(_own_projects(meta))) or (meta.get("cliente") or "?").strip()
@@ -1612,3 +1615,264 @@ def resume_text(project: str, session_id: str | None = None, budget: int = 1200)
         lines.append("Other active sessions on this project (don't step on their scope):")
         lines += format_other_sessions(others)
     return truncate("\n".join(lines), budget, "memory_resume")
+
+
+# --- preguntas y ofertas: nacen por tool/CLI, validadas contra wiki/_schema.json --------
+
+QUESTION_CLOSE_STATUSES = ("respondida", "descartada")
+OFFER_DRAFTS_AGENT = "drafts"  # wiki/staging/drafts/: borradores desde eventos `money`
+MONEY_TO_OFFER_STATUS = {"draft": "borrador", "sent": "enviada", "accepted": "aceptada",
+                         "paid": "aceptada", "rejected": "rechazada"}
+
+
+def _fm_value(value) -> str:
+    """One-line frontmatter value, quoted when a YAML reader would misread it."""
+    from memory_boost.lessons import _scalar
+    return _scalar(_one_line(str(value)))
+
+
+def _fm_items(values: list[str]) -> str:
+    """'[a, b]'; an item with ',', ':', '#', quotes or brackets goes in double quotes."""
+    items = [_one_line(v) for v in values if v and v.strip()]
+    return "[" + ", ".join(json.dumps(v, ensure_ascii=False) if re.search(r"[,:#\[\]{}\"']", v) else v
+                           for v in items) + "]"
+
+
+def _typed_dir(ptype: str) -> tuple[Path, dict, Path, str | None]:
+    """(wiki, schema, folder for a new `ptype` page, staging agent). The folder is
+    wiki/<dir of the type> or wiki/staging/<agent>/ with MEMORY_BOOST_STAGING_AGENT."""
+    from memory_boost import schema, staging
+    wiki = wiki_dir()
+    sch = schema.load_schema(wiki)  # a broken _schema.json fails before anything is written
+    tdef = sch.get("types", {}).get(ptype)
+    if not isinstance(tdef, dict) or not tdef.get("dir"):
+        raise ValueError(f"wiki/_schema.json no declara el tipo {ptype!r} (con su 'dir'): "
+                         f"añádelo antes de crear páginas {ptype}")
+    agent = staging.staging_agent()
+    return wiki, sch, (staging.staging_root(wiki) / agent if agent else wiki / tdef["dir"]), agent
+
+
+def _write_checked(p: Path, text: str, sch: dict, wiki: Path, staged: bool, what: str) -> Path:
+    """Write `text` to `p`, validate it; on errors restore what was there and raise."""
+    from memory_boost import schema, staging
+    p.parent.mkdir(parents=True, exist_ok=True)
+    previous = p.read_text(encoding="utf-8") if p.exists() else None
+    p.write_text(text, encoding="utf-8")
+    errors = (staging.check_staged if staged else schema.check_page)(p, sch, wiki)
+    if errors:
+        if previous is None:
+            p.unlink()
+        else:
+            p.write_text(previous, encoding="utf-8")
+        raise ValueError(f"{what} rejected by wiki/_schema.json:\n" + "\n".join(errors))
+    return p
+
+
+def _page_text(meta: list[str], title: str, body: str) -> str:
+    return "---\n" + "\n".join(meta) + f"\n---\n# {title}\n\n" + (body.strip() + "\n" if body.strip() else "")
+
+
+def save_question(project: str, title: str, decide: str, opciones: list[str] | None = None,
+                  postura: str | None = None, body: str = "", scope: str | None = None) -> Path:
+    """Open a question: wiki/<dir of pregunta>/<slug>.md with status abierta. `decide`:
+    who answers it (the schema's enum); `scope` defaults to the project's. Validated
+    against wiki/_schema.json; a rejected page is not left behind."""
+    proj = safe_slug(project, "project")
+    title = _one_line(title)
+    if not title:
+        raise ValueError("title is empty")
+    slug = safe_slug(slugify(title)[:80].strip("-") or "", "question title")
+    if not _one_line(decide or ""):
+        raise ValueError("decide is empty (who answers: e.g. user | agent | client)")
+    wiki, sch, folder, agent = _typed_dir("pregunta")
+    p = folder / f"{slug}.md"
+    if p.exists():
+        raise ValueError(f"the question {slug!r} already exists ({p}): close it or use another title")
+    scope = _one_line(scope or "") or project_scope(proj)
+    meta = [f"title: {_fm_value(title)}", f"created: {_today()}", "type: pregunta"]
+    if scope:
+        meta.append(f"scope: {scope}")
+    meta += [f"project: {proj}", "status: abierta", f"decide: {_one_line(decide)}"]
+    if opciones and any(o.strip() for o in opciones):
+        meta.append(f"opciones: {_fm_items(opciones)}")
+    if postura and postura.strip():
+        meta.append(f"postura: {_fm_value(postura)}")
+    return _write_checked(p, _page_text(meta, title, body), sch, wiki, bool(agent), "question")
+
+
+def close_question(slug: str, status: str = "respondida", resuelta_por: str | None = None) -> Path:
+    """Close an open question: status respondida | descartada, `resuelta_por` = the
+    decision that answers it, `updated` = today. With MEMORY_BOOST_STAGING_AGENT the
+    closed copy goes to the staging queue and the wiki page is left as it was."""
+    if status not in QUESTION_CLOSE_STATUSES:
+        raise ValueError(f"invalid status: {status!r} ({'|'.join(QUESTION_CLOSE_STATUSES)})")
+    name = safe_slug(slug, "question")
+    wiki, sch, folder, agent = _typed_dir("pregunta")
+    src = wiki / sch["types"]["pregunta"]["dir"] / f"{name}.md"
+    if agent and (folder / f"{name}.md").exists():
+        src = folder / f"{name}.md"  # a question opened in the queue is closed there
+    if not src.exists():
+        raise ValueError(f"no question {name!r} ({src})")
+    text = src.read_text(encoding="utf-8")
+    m = FRONTMATTER_RE.match(text)
+    if not m:
+        raise ValueError(f"{src}: no frontmatter")
+    sets = {"status": status}
+    if resuelta_por:
+        sets["resuelta_por"] = safe_slug(resuelta_por, "resuelta_por")
+    head = [ln for ln in m.group(1).splitlines() if not any(ln.startswith(f"{k}:") for k in sets)]
+    head += [f"{k}: {v}" for k, v in sets.items()]
+    text = _set_updated("---\n" + "\n".join(head) + "\n---\n" + text[m.end():], _today())
+    return _write_checked(folder / f"{name}.md", text, sch, wiki, bool(agent), "question")
+
+
+def save_offer(project: str, cliente: str, title: str, status: str, importe: float | None = None,
+               moneda: str = "EUR", resultado: str | None = None, evidencia: str | None = None,
+               aprendizaje: str | None = None, body: str = "") -> Path:
+    """Write wiki/<dir of oferta>/<slug>.md with scope cliente:<cliente>. Writing an
+    existing offer again (same title) updates it: `created` and, without a new body,
+    the body are kept. Validated against wiki/_schema.json; a rejected write is undone."""
+    proj = safe_slug(project, "project")
+    client = safe_slug(cliente, "cliente")
+    title = _one_line(title)
+    if not title:
+        raise ValueError("title is empty")
+    if not _one_line(status or ""):
+        raise ValueError("status is empty (e.g. borrador | enviada | aceptada | rechazada)")
+    if importe is not None and (isinstance(importe, bool) or not isinstance(importe, (int, float))):
+        raise ValueError("importe must be a number")
+    slug = safe_slug(slugify(title)[:80].strip("-") or "", "offer title")
+    wiki, sch, folder, agent = _typed_dir("oferta")
+    p = folder / f"{slug}.md"
+    created, old_body = _today(), ""
+    if p.exists():
+        old_meta, old_body = parse_frontmatter(p.read_text(encoding="utf-8"))
+        created = old_meta.get("created") or created
+        old_body = re.sub(r"^\s*# [^\n]*\n", "", old_body, count=1)
+    meta = [f"title: {_fm_value(title)}", f"created: {created}", "type: oferta",
+            f"scope: cliente:{client}", f"cliente: {client}", f"project: {proj}",
+            f"status: {_one_line(status)}"]
+    if p.exists():
+        meta.append(f"updated: {_today()}")
+    if importe is not None:
+        meta += [f"importe: {_amount(importe)}", f"moneda: {_one_line(moneda or 'EUR')}"]
+    for key, value in (("resultado", resultado), ("evidencia", evidencia), ("aprendizaje", aprendizaje)):
+        if value and value.strip():
+            meta.append(f"{key}: {_fm_value(value)}")
+    return _write_checked(p, _page_text(meta, title, body if body.strip() else old_body),
+                          sch, wiki, bool(agent), "offer")
+
+
+def _amount(value) -> str:
+    """1250.0 -> '1250', 1250.5 -> '1250.5' (the schema's number pattern)."""
+    v = float(value)
+    return str(int(v)) if v.is_integer() else f"{v:.2f}".rstrip("0")
+
+
+def _amount_key(value) -> str | None:
+    try:
+        return _amount(value) if value not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _offer_key(meta: dict) -> tuple:
+    return (norm_project((meta.get("project") or "").strip().strip("[]")),
+            slugify(meta.get("cliente") or ""), _amount_key((meta.get("importe") or "").strip()))
+
+
+def _event_client(project: str, ev: dict, ref: str) -> str:
+    """The project's client (scope cliente:<x>), else the event's first org, else the
+    document's name: the 'cliente/concepto' an offer draft is keyed on."""
+    scope = project_scope(project) or ""
+    if scope.startswith("cliente:") and scope[len("cliente:"):]:
+        return slugify(scope[len("cliente:"):])
+    for org in ev.get("orgs") or []:
+        if isinstance(org, str) and slugify(org.split(":", 1)[-1]):
+            return slugify(org.split(":", 1)[-1])
+    return slugify(Path(ref).stem) or "sin-cliente"
+
+
+def offer_drafts(apply: bool = False) -> list[dict]:
+    """One offer draft per (project, cliente/concepto, importe) of the `quote` money
+    entries in the events that no offer (wiki or wiki/staging/drafts/) already has.
+    The latest event of a key sets its status. With apply=True each draft is written to
+    wiki/staging/drafts/<slug>.md (`memory-boost staging merge` moves it into the wiki)."""
+    from memory_boost import staging
+    wiki = wiki_dir()
+    drafts_dir = staging.staging_root(wiki) / OFFER_DRAFTS_AGENT
+    odir = wiki / "ofertas"
+    try:
+        from memory_boost import schema
+        tdef = schema.load_schema(wiki).get("types", {}).get("oferta") or {}
+        odir = wiki / (tdef.get("dir") or "ofertas")
+    except ValueError:
+        pass
+    existing = set()
+    for p in sorted(odir.glob("*.md")) + sorted(drafts_dir.glob("*.md")):
+        try:
+            existing.add(_offer_key(parse_frontmatter(p.read_text(encoding="utf-8"))[0]))
+        except (OSError, UnicodeDecodeError):
+            continue
+    found: dict[tuple, dict] = {}
+    for ev in iter_events():
+        project = norm_project(str(ev.get("project") or ""))
+        if not project or not SLUG_RE.match(project) or not isinstance(ev.get("money"), list):
+            continue
+        for m in ev["money"]:
+            if not isinstance(m, dict) or m.get("kind") != "quote":
+                continue
+            ref = str(m.get("ref") or "")
+            client = _event_client(project, ev, ref)
+            key = (project, client, _amount_key(m.get("amount")))
+            if key in existing:
+                continue
+            ts = str(ev.get("ts") or "")
+            found[key] = {"project": project, "cliente": client, "importe": key[2],
+                          "moneda": m.get("currency") or "EUR", "ref": ref,
+                          "status": MONEY_TO_OFFER_STATUS.get(m.get("status"), "borrador"),
+                          "created": ev.get("date_local") or ts[:10] or _today(), "ts": ts,
+                          "action": _one_line(str(ev.get("action") or ""))}
+    out = []
+    taken = {p.stem for p in drafts_dir.glob("*.md")} | {p.stem for p in odir.glob("*.md")}
+    for d in found.values():
+        base = slugify(f"oferta-{d['project']}-{d['cliente']}-{d['importe'] or Path(d['ref']).stem}")[:72]
+        slug, n = base.strip("-"), 2
+        while slug in taken:
+            slug, n = f"{base}-{n}", n + 1
+        taken.add(slug)
+        d["slug"], d["path"] = slug, str(drafts_dir / f"{slug}.md")
+        out.append(d)
+        if apply:
+            _write_offer_draft(Path(d["path"]), d)
+    return out
+
+
+def _write_offer_draft(p: Path, d: dict) -> None:
+    title = f"Oferta {d['cliente']} ({d['project']})"
+    if d["importe"]:
+        title += f" {d['importe']} {d['moneda']}"
+    meta = [f"title: {_fm_value(title)}", f"created: {d['created']}", "type: oferta",
+            f"scope: cliente:{d['cliente']}", f"cliente: {d['cliente']}", f"project: {d['project']}",
+            f"status: {d['status']}"]
+    if d["importe"]:
+        meta += [f"importe: {d['importe']}", f"moneda: {d['moneda']}"]
+    if d["ref"]:
+        meta.append(f"source: {_fm_value(d['ref'])}")
+    body = (f"Borrador generado por `memory-boost offer drafts` desde el evento {d['ts'] or '?'}"
+            f" ({d['action'] or 'sin acción'}). Revísalo y `memory-boost staging merge`.")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(_page_text(meta, title, body), encoding="utf-8")
+
+
+def format_offer_drafts(drafts: list[dict], applied: bool) -> str:
+    if not drafts:
+        return "(no hay ofertas nuevas que proponer desde eventos money/quote)\n"
+    verb = "escrita" if applied else "se escribiría"
+    lines = [f"{verb}: {d['path']}  [{d['project']} · {d['cliente']} · "
+             f"{(d['importe'] + ' ' + d['moneda']) if d['importe'] else 'sin importe'} · {d['status']}]"
+             for d in drafts]
+    if not applied:
+        lines.append(f"(dry-run) {plural(len(drafts), 'borrador', 'borradores')}; --apply los escribe "
+                     "en wiki/staging/drafts/")
+    return "\n".join(lines) + "\n"

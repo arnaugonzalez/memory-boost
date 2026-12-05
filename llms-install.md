@@ -5,7 +5,7 @@ memory-boost and register it as an MCP server. Follow these steps in order. Run 
 fails, stop and report the command and its stderr. Ask the user before you edit a global config
 file (anything under `~`) or write outside the memory home.
 
-What it is: a markdown wiki that agents read and write over MCP (nine `memory_*` tools), plus
+What it is: a markdown wiki that agents read and write over MCP (eleven `memory_*` tools), plus
 `drift` reports on that memory and `mine` digests of local Claude Code transcripts. Everything is
 local files; nothing is sent anywhere. The optional semantic recall talks only to a local Ollama.
 
@@ -116,7 +116,7 @@ For the HTTP server: `curl -s -X POST http://127.0.0.1:8765/mcp -H 'Content-Type
 returns `"serverInfo":{"name":"memory-boost","version":"0.2.1"}`.
 
 The MCP tools: `memory_brief`, `memory_recall`, `memory_page`, `memory_save`, `memory_checkpoint`,
-`memory_resume`, `memory_drift`, `memory_lesson`, `memory_shelf`.
+`memory_resume`, `memory_drift`, `memory_lesson`, `memory_shelf`, `memory_question`, `memory_offer`.
 
 ## 6. Tell the agent to use it
 

@@ -19,7 +19,7 @@ ONTOLOGY = {
         "context": {"dir": "context", "required": ["title", "type", "scope"]},
         "pregunta": {
             "dir": "preguntas",
-            "required": ["title", "created", "type", "scope", "project", "status", "decide", "opciones"],
+            "required": ["title", "created", "type", "scope", "project", "status", "decide"],
             "enums": {"status": ["abierta", "respondida", "descartada"],
                       "decide": ["user", "agent", "client"]},
         },
@@ -99,7 +99,8 @@ def test_valid_relation_to_existing_page_passes(wiki):
 def test_relation_as_block_list_is_checked(wiki):
     text = "---\ntitle: Idea\ncreated: 2026-01-12\nscope: personal\naplica_a:\n  - acme\n  - nadie\n---\n"
     assert errors_of(wiki, "concepts/idea.md", text) == [
-        "concepts/idea.md: aplica_a: 'nadie' no existe como página (esperado: página de tipo project, cliente)"]
+        "concepts/idea.md: aplica_a: 'nadie' no existe como página "
+        "(esperado: página de tipo project, cliente)"]
 
 
 def test_frontmatter_glued_to_value_is_reported(wiki):
@@ -305,7 +306,8 @@ def test_require_rule_reports_missing_field(wiki):
 def test_optional_enum_and_number(wiki):
     results_wiki(wiki)
     assert errors_of(wiki, "ofertas/o.md", "---\n" + OFERTA + "---\n# x\n") == []
-    assert errors_of(wiki, "ofertas/o.md", "---\n" + OFERTA + "importe: 1250.50\nmoneda: EUR\n---\n# x\n") == []
+    priced = "---\n" + OFERTA + "importe: 1250.50\nmoneda: EUR\n---\n# x\n"
+    assert errors_of(wiki, "ofertas/o.md", priced) == []
     errs = errors_of(wiki, "ofertas/o.md", "---\n" + OFERTA + "importe: mil\nmoneda: GBP\n---\n# x\n")
     assert errs == [
         "ofertas/o.md: moneda: 'GBP' no es válido (esperado: EUR, USD)",
@@ -317,7 +319,8 @@ def test_schema_file_adds_result_fields_and_evidence_rule(wiki):
     errs = errors_of(wiki, "decisions/x.md", "---\n" + DECISION + "resultado: erronea\n---\n# x\n")
     assert errs == ["decisions/x.md: evidencia: resultado sin evidencia: cita qué lo demuestra "
                     "(esperado: campo presente y no vacío)"]
-    ok = "---\n" + DECISION + "resultado: erronea\naprendizaje: medir antes\nevidencia: incidente 12\n---\n# x\n"
+    ok = ("---\n" + DECISION
+          + "resultado: erronea\naprendizaje: medir antes\nevidencia: incidente 12\n---\n# x\n")
     assert errors_of(wiki, "decisions/x.md", ok) == []
     errs = errors_of(wiki, "ofertas/o.md", "---\n" + OFERTA + "resultado: quizá\nimporte: mil\n---\n# x\n")
     assert errs == ["ofertas/o.md: resultado: 'quizá' no es válido "
@@ -343,7 +346,8 @@ def test_unquoted_colon_value_breaks_yaml(tmp_path):
     page.write_text("---\ntitle: Precio: 990 €\ncreated: 2026-12-05\n---\n# x\n", encoding="utf-8")
     errors = schema.check_page(page, schema.load_schema(wiki), wiki)
     assert any("rompe a los lectores YAML" in e and "title" in e for e in errors)
-    page.write_text('---\ntitle: "Precio: 990 €"\ncreated: 2026-12-05\ntags: [a, b]\n---\n# x\n', encoding="utf-8")
+    page.write_text('---\ntitle: "Precio: 990 €"\ncreated: 2026-12-05\ntags: [a, b]\n---\n# x\n',
+                    encoding="utf-8")
     assert not any("YAML" in e for e in schema.check_page(page, schema.load_schema(wiki), wiki))
 
 

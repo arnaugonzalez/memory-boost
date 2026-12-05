@@ -13,7 +13,6 @@ project that reads it."""
 from __future__ import annotations
 
 import json
-
 from pathlib import Path
 
 from memory_boost import core, schema

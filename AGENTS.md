@@ -17,7 +17,7 @@ memory-boost mine                          # digest of the person's real ~/.clau
 
 To register the MCP server (name `memory`, stdio, `memory-boost serve`) follow
 [llms-install.md](llms-install.md) step by step: it has the block per harness and a check that
-the server answers with nine `memory_*` tools.
+the server answers with eleven `memory_*` tools.
 
 Steps:
 

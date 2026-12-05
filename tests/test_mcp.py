@@ -1,5 +1,6 @@
 """Protocol-level test: start `memory-boost serve` over stdio and call every tool."""
 import asyncio
+import json
 import os
 import socket
 import subprocess
@@ -13,7 +14,7 @@ from mcp.client.streamable_http import streamable_http_client
 from memory_boost import __version__
 
 TOOLS = {"memory_brief", "memory_recall", "memory_page", "memory_save", "memory_drift", "memory_lesson",
-         "memory_checkpoint", "memory_resume", "memory_shelf"}
+         "memory_checkpoint", "memory_resume", "memory_shelf", "memory_question", "memory_offer"}
 
 
 async def _session_calls():
@@ -37,6 +38,14 @@ async def _session_calls():
         out["resume"] = await s.call_tool("memory_resume", {"project": "acme-api", "session_id": "t1"})
         out["shelf"] = await s.call_tool("memory_shelf", {"text": "mcp idea", "project": "acme-api"})
         out["bad"] = await s.call_tool("memory_page", {"name": "../../etc/passwd"})
+        out["q_open"] = await s.call_tool("memory_question", {
+            "action": "open", "project": "acme-api", "title": "¿Monorepo?", "decide": "user",
+            "opciones": ["sí", "no"]})
+        out["q_close"] = await s.call_tool("memory_question", {
+            "action": "close", "slug": "monorepo", "status": "descartada"})
+        out["offer"] = await s.call_tool("memory_offer", {
+            "project": "acme-api", "cliente": "acme", "title": "Web fase 1", "status": "enviada",
+            "importe": 1200})
         return tools, out
 
 
@@ -44,7 +53,21 @@ def text(result):
     return "".join(c.text for c in result.content)
 
 
+def _question_offer_schema(home):
+    s = {"version": 1, "scope": {"required": False},
+         "types": {"project": {"dir": "projects", "required": ["title"]},
+                   "decision": {"dir": "decisions", "required": ["title"]},
+                   "concept": {"dir": "concepts", "required": ["title"]},
+                   "context": {"dir": "context", "required": ["title"]},
+                   "pregunta": {"dir": "preguntas", "required": ["title", "project", "status", "decide"],
+                                "enums": {"status": ["abierta", "respondida", "descartada"]}},
+                   "oferta": {"dir": "ofertas", "required": ["title", "cliente", "status", "project"]}},
+         "relations": {}, "rules": []}
+    (home / "wiki/_schema.json").write_text(json.dumps(s), encoding="utf-8")
+
+
 def test_all_tools_over_stdio(home):
+    _question_offer_schema(home)
     tools, out = asyncio.run(_session_calls())
     assert set(tools) == TOOLS
     info = out["init"].serverInfo
@@ -61,6 +84,11 @@ def test_all_tools_over_stdio(home):
     assert "**Task:** probe" in text(out["resume"])
     assert text(out["shelf"]) == "shelved: concepts/idea-shelf.md | - [2026-09-24] (acme-api) mcp idea"
     assert out["bad"].isError and "invalid page name" in text(out["bad"])
+    assert text(out["q_open"]).startswith("question opened: monorepo")
+    assert text(out["q_close"]) == "question closed: monorepo | descartada"
+    assert "status: descartada" in (home / "wiki/preguntas/monorepo.md").read_text()
+    assert text(out["offer"]) == "offer saved: web-fase-1 | enviada"
+    assert "scope: cliente:acme" in (home / "wiki/ofertas/web-fase-1.md").read_text()
 
 
 def _free_port() -> int:
