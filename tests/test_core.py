@@ -376,6 +376,20 @@ def test_brief_cross_block_toggles(home):
     assert "propia title — " not in text  # own pages are not "from other projects"
 
 
+def test_brief_cross_shows_own_results_apart(home):
+    _schema_with_brief(home, {"acme-api": {"cross": True}})
+    _result_page(home, "decisions", "propia-mal", project="acme-api", scope="personal", created="2026-08-01")
+    _result_page(home, "decisions", "propia-bien", project="acme-api", resultado="acertada", created="2026-09-01")
+    text = core.brief("acme-api")["text"]
+    own = text.split("### acme-api — lo que ya salió bien o mal\n")[1].split("\n\n")[0]
+    assert own.splitlines()[:2] == [
+        '- [2026-09-01] propia-bien title — acertada: aprendido propia-bien → memory_page("propia-bien")',
+        '- [2026-08-01] propia-mal title — erronea: aprendido propia-mal → memory_page("propia-mal")']
+    assert CROSS not in text  # nothing from other projects
+    _schema_with_brief(home, {"acme-api": {"cross": False}})
+    assert "lo que ya salió bien o mal" not in core.brief("acme-api")["text"]
+
+
 def test_brief_cross_skips_other_clients_and_unlinked_pages(home):
     _schema_with_brief(home, {"acme-api": {"cross": True}})
     _result_page(home, "ofertas", "oferta-otro", project=None, scope="cliente:otro",

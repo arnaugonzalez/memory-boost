@@ -102,6 +102,7 @@ BRIEF_BUDGET = 1200
 # Cross-project block (`"brief": {"<project>": {"cross": true}}` in _schema.json).
 BRIEF_CROSS = 10
 BRIEF_UNVERIFIED = 8
+BRIEF_OWN_RESULTS = 10
 # Log bullets that carry v2 pending ids ("[proj#n|sN]"): brief() takes those from the
 # open-pending fold instead, so a closed item does not reappear through the log.
 _PENDING_TAG_RE = re.compile(r"\[[a-z0-9-]+#\d+\|")
@@ -655,6 +656,23 @@ def _cross_lines(project: str, pages: list[tuple[str, dict]]) -> list[str]:
     return lines
 
 
+def _own_result_lines(project: str, pages: list[tuple[str, dict]]) -> list[str]:
+    """The project's own decisions/ofertas with a verified result: what already went
+    right or wrong here, so the agent doesn't repeat a mistake or drop what worked."""
+    lines = []
+    for slug, meta in pages:
+        resultado = (meta.get("resultado") or "").strip()
+        if resultado not in ("acertada", "erronea") or project not in _own_projects(meta):
+            continue
+        line = f"- [{meta.get('created') or '?'}] {_one_line(meta.get('title') or slug)} — {resultado}"
+        if aprendizaje := (meta.get("aprendizaje") or "").strip():
+            line += f": {_one_line(aprendizaje)}"
+        lines.append(line + f' → memory_page("{slug}")')
+        if len(lines) >= BRIEF_OWN_RESULTS:
+            break
+    return lines
+
+
 def _unverified_lines(project: str, pages: list[tuple[str, dict]]) -> list[str]:
     lines = []
     for slug, meta in pages:
@@ -712,6 +730,10 @@ def brief(cwd_or_project: str | None, budget: int | None = None) -> dict:
                            "propón cerrarla.")
         if cfg.get("cross") is True:
             pages = _result_pages()
+            if own := _own_result_lines(project, pages):
+                blocks.append(f"### {project} — lo que ya salió bien o mal\n"
+                              + truncate("\n".join(own), budget * 3 // 12, "memory_recall")
+                              + "\nNo repitas lo que salió mal ni abandones lo que funcionó sin decirlo.")
             if cross := _cross_lines(project, pages):
                 blocks.append("### De otros proyectos — decisiones y ofertas con resultado\n"
                               + truncate("\n".join(cross), budget * 3 // 12, "memory_recall"))

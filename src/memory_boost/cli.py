@@ -96,12 +96,13 @@ CHECK_SKIP_FILES = ("log.md", "log-archive.md", "index.md")
 
 
 def _checkable(path: Path, wiki: Path) -> bool:
-    """A wiki page `check` validates: .md, not log/index, not in staging/, no `_*` part."""
+    """A wiki page `check` validates: .md inside a type folder (root files such as
+    SCHEMA.md or log.md are docs, not pages), not in staging/, no `_*` part."""
     try:
         parts = path.relative_to(wiki).parts
     except ValueError:
         return path.suffix == ".md"  # outside the wiki: the caller asked for it explicitly
-    if not parts or path.suffix != ".md" or parts[0] == "staging" or path.name in CHECK_SKIP_FILES:
+    if len(parts) < 2 or path.suffix != ".md" or parts[0] == "staging" or path.name in CHECK_SKIP_FILES:
         return False
     return not any(part.startswith("_") for part in parts)
 

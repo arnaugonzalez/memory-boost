@@ -157,6 +157,7 @@ def test_check_clean_wiki_and_broken_page(home):
     (wiki / "staging" / "hermes").mkdir(parents=True)
     (wiki / "staging" / "hermes" / "x.md").write_text("no frontmatter\n")
     (wiki / "_notes.md").write_text("no frontmatter\n")
+    (wiki / "SCHEMA.md").write_text("# docs at the wiki root, not a page\n")
     assert json.loads(run(["check", "--all", "--json"]).stdout)["checked"] == 12  # + broken.md only
     assert run(["check"]).returncode == 2
 
