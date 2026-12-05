@@ -12,7 +12,7 @@ ONTOLOGY = {
         "project": {"dir": "projects", "required": ["title", "created", "type", "scope"]},
         "decision": {
             "dir": "decisions",
-            "required": ["title", "created", "type", "scope", "status", "review_by", "project"],
+            "required": ["title", "created", "type", "scope", "status", "project"],
             "enums": {"status": ["proposed", "accepted", "rejected", "superseded"]},
         },
         "concept": {"dir": "concepts", "required": ["title", "created", "scope"]},
@@ -26,22 +26,22 @@ ONTOLOGY = {
         "cliente": {"dir": "clientes", "required": ["title", "created", "type", "scope"]},
         "oferta": {
             "dir": "ofertas",
-            "required": ["title", "created", "type", "scope", "cliente", "status"],
+            "required": ["title", "created", "type", "scope", "cliente", "status", "project"],
             "enums": {"status": ["borrador", "enviada", "aceptada", "rechazada", "caducada"]},
         },
-        "patron": {"dir": "patrones", "required": ["title", "created", "type", "scope"]},
-        "invariante": {"dir": "invariantes", "required": ["title", "created", "type", "scope"]},
     },
     "relations": {
         "aplica_a": {"to": ["project", "cliente"]},
-        "transferido_de": {"to": ["project", "cliente", "decision", "concept", "patron"]},
-        "bloqueado_por": {"to": ["decision", "pregunta", "project"]},
-        "reemplaza_a": {"to": ["decision", "patron", "invariante", "oferta"]},
+        "transferido_de": {"to": ["project", "cliente", "decision", "concept"]},
+        "superseded_by": {"to": ["decision", "oferta"]},
+        "resuelta_por": {"to": ["decision"]},
     },
     "rules": [
         {"if": {"scope": "transferible"}, "forbid": ["cliente"],
          "msg": "una página transferible no puede nombrar un cliente: "
                 "usa scope cliente:<slug> o quita el campo"},
+        {"if": {"status": ["proposed", "accepted"]}, "require": ["review_by"],
+         "msg": "una decisión vigente necesita fecha de revisión"},
     ],
 }
 
@@ -79,10 +79,10 @@ VALID = {
     "clientes/mrimmobiliaria.md": ("title: MR Inmobiliaria\ncreated: 2026-02-01\ntype: cliente\n"
                                    "scope: cliente:mrimmobiliaria\n"),
     "ofertas/oferta-1.md": ("title: Oferta 1\ncreated: 2026-03-01\ntype: oferta\n"
-                            "scope: cliente:mrimmobiliaria\ncliente: mrimmobiliaria\nstatus: borrador\n"),
-    "patrones/reintentos.md": "title: Reintentos\ncreated: 2026-04-01\ntype: patron\nscope: transferible\n",
-    "invariantes/sin-float.md": ("title: Sin float\ncreated: 2026-04-02\ntype: invariante\n"
-                                 "scope: transferible\n"),
+                            "scope: cliente:mrimmobiliaria\ncliente: mrimmobiliaria\nstatus: borrador\n"
+                            "project: acme\n"),
+    "decisions/descartada.md": ("title: Descartada\ncreated: 2026-01-10\ntype: decision\n"
+                                "scope: personal\nstatus: rejected\nproject: acme\n"),
 }
 
 
@@ -193,7 +193,43 @@ def test_empty_file_is_reported(wiki):
 def test_missing_required_fields_are_reported(wiki):
     errs = errors_of(wiki, "decisions/sin-campos.md", "---\ntitle: Sin campos\n---\n")
     fields = {e.split(": ")[1] for e in errs}
-    assert {"created", "type", "scope", "status", "review_by", "project"} <= fields
+    assert {"created", "type", "scope", "status", "project"} <= fields
+
+
+BARE_DECISION = "title: D\ncreated: 2026-01-10\ntype: decision\nscope: personal\nproject: acme\n"
+
+
+@pytest.mark.parametrize("status,needs", [("proposed", True), ("accepted", True),
+                                           ("rejected", False), ("superseded", False)])
+def test_review_by_required_only_while_decision_is_live(wiki, status, needs):
+    errs = errors_of(wiki, "decisions/d.md", f"---\n{BARE_DECISION}status: {status}\n---\n")
+    assert errs == (["decisions/d.md: review_by: una decisión vigente necesita fecha de revisión "
+                     "(esperado: campo presente y no vacío)"] if needs else [])
+
+
+def test_superseded_by_is_a_relation_single_or_list(wiki):
+    write(wiki, "decisions/nueva.md", f"---\n{BARE_DECISION}status: accepted\nreview_by: 2027-01-01\n---\n")
+    old = f"---\n{BARE_DECISION}status: superseded\n"
+    assert errors_of(wiki, "decisions/vieja.md", old + "superseded_by: nueva\n---\n") == []
+    assert errors_of(wiki, "decisions/vieja.md", old + "superseded_by:\n  - nueva\n---\n") == []
+    assert errors_of(wiki, "decisions/vieja.md", old + "superseded_by: [nueva, acme]\n---\n") == [
+        "decisions/vieja.md: superseded_by: 'acme' es de tipo 'project' "
+        "(esperado: página de tipo decision, oferta)"]
+
+
+def test_pregunta_resuelta_por_points_to_a_decision(wiki):
+    write(wiki, "decisions/nueva.md", f"---\n{BARE_DECISION}status: accepted\nreview_by: 2027-01-01\n---\n")
+    base = ("---\ntitle: ¿Cuál?\ncreated: 2026-11-01\ntype: pregunta\nscope: personal\nproject: acme\n"
+            "status: respondida\ndecide: user\nopciones: [a, b]\n")
+    assert errors_of(wiki, "preguntas/q.md", base + "resuelta_por: nueva\n---\n") == []
+    assert errors_of(wiki, "preguntas/q.md", base + "resuelta_por: acme\n---\n") == [
+        "preguntas/q.md: resuelta_por: 'acme' es de tipo 'project' (esperado: página de tipo decision)"]
+
+
+def test_oferta_requires_project(wiki):
+    text = VALID["ofertas/oferta-1.md"].replace("project: acme\n", "")
+    assert errors_of(wiki, "ofertas/o.md", "---\n" + text + "---\n") == [
+        "ofertas/o.md: project: falta (esperado: campo obligatorio para type oferta)"]
 
 
 def test_enum_and_date_format_are_reported(wiki):
@@ -223,7 +259,7 @@ def test_invalid_schema_json_raises_with_path(tmp_path):
 def test_core_page_dirs_follows_schema(wiki):
     dirs = dict(core.page_dirs(wiki))
     assert dirs["pregunta"] == "preguntas"
-    assert len(dirs) == 9
+    assert len(dirs) == 7
 
 
 def test_core_page_dirs_falls_back_without_schema(tmp_path):
@@ -253,7 +289,7 @@ def results_wiki(wiki):
 DECISION = ("title: Usar Postgres\ncreated: 2026-01-10\ntype: decision\nscope: transferible\n"
             "status: accepted\nreview_by: 2027-01-01\nproject: acme\n")
 OFERTA = ("title: Oferta 1\ncreated: 2026-03-01\ntype: oferta\nscope: cliente:mrimmobiliaria\n"
-          "cliente: mrimmobiliaria\nstatus: aceptada\n")
+          "cliente: mrimmobiliaria\nstatus: aceptada\nproject: acme\n")
 
 
 def test_require_rule_reports_missing_field(wiki):
@@ -309,3 +345,56 @@ def test_unquoted_colon_value_breaks_yaml(tmp_path):
     assert any("rompe a los lectores YAML" in e and "title" in e for e in errors)
     page.write_text('---\ntitle: "Precio: 990 €"\ncreated: 2026-12-05\ntags: [a, b]\n---\n# x\n', encoding="utf-8")
     assert not any("YAML" in e for e in schema.check_page(page, schema.load_schema(wiki), wiki))
+
+
+# --- client isolation in check_page -------------------------------------------
+
+def _clients(wiki):
+    write(wiki, "projects/web-mr.md", "---\ntitle: web-mr\ncreated: 2026-01-10\ntype: project\n"
+          "scope: cliente:mrimmobiliaria\n---\n")
+    write(wiki, "projects/tienda.md", "---\ntitle: tienda\ncreated: 2026-01-10\ntype: project\n"
+          "scope: cliente:zapatos\n---\n")
+
+
+def test_client_page_applying_to_other_clients_project_is_reported(wiki):
+    _clients(wiki)
+    base = ("---\ntitle: Oferta\ncreated: 2026-03-01\ntype: oferta\nscope: cliente:mrimmobiliaria\n"
+            "cliente: mrimmobiliaria\nstatus: borrador\nproject: acme\n")
+    errs = errors_of(wiki, "ofertas/o.md", base + "aplica_a: [tienda]\n---\n")
+    assert errs == ["ofertas/o.md: aplica_a: 'tienda' es del cliente:zapatos y esta página es de "
+                    "cliente:mrimmobiliaria (esperado: proyectos de cliente:mrimmobiliaria, personales "
+                    "o sin cliente)"]
+    assert errors_of(wiki, "ofertas/o.md", base + "aplica_a: [web-mr, acme]\n---\n") == []
+
+
+@pytest.mark.parametrize("extra,field,name", [
+    ("title: Lo que aprendí con MR Immobiliaria\n", "title", None),
+    ("title: Precios para web-mr\n", "title", "web-mr"),
+    ("title: Precios\ntags: [seo, zapatos]\n", "tags", "zapatos"),
+])
+def test_transferible_page_naming_a_client_slug_is_reported(wiki, extra, field, name):
+    _clients(wiki)
+    errs = errors_of(wiki, "concepts/c.md",
+                     "---\n" + extra + "created: 2026-01-10\nscope: transferible\n---\n")
+    if name is None:
+        assert errs == []  # "mr immobiliaria" is not the slug "mrimmobiliaria"
+    else:
+        assert errs == [f"concepts/c.md: {field}: una página transferible nombra al cliente {name} "
+                        "(esperado: scope cliente:<slug> o quitar el nombre del cliente)"]
+    ok = "---\ntitle: Precios\ntags: [seo]\ncreated: 2026-01-10\nscope: transferible\n---\n"
+    assert errors_of(wiki, "concepts/c.md", ok) == []
+    personal = "---\ntitle: Precios para web-mr\ncreated: 2026-01-10\nscope: personal\n---\n"
+    assert errors_of(wiki, "concepts/c.md", personal) == []
+
+
+def test_client_index_is_computed_once_per_check_all(wiki, monkeypatch):
+    from memory_boost import cli
+    _clients(wiki)
+    write(wiki, "concepts/c.md",
+          "---\ntitle: Precios zapatos\ncreated: 2026-01-10\nscope: transferible\n---\n")
+    calls = []
+    real = schema.client_index
+    monkeypatch.setattr(schema, "client_index", lambda *a: calls.append(1) or real(*a))
+    errors, checked = cli.check_paths([wiki], wiki)
+    assert len(calls) == 1 and checked > 3
+    assert any("nombra al cliente zapatos" in e for e in errors)

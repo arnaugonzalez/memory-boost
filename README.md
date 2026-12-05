@@ -255,18 +255,25 @@ Page types live in the wiki, in `wiki/_schema.json`. Without it, a minimal defau
     "decision": {"dir": "decisions", "required": ["title", "created", "type", "scope", "status", "project"],
                  "enums": {"status": ["proposed", "accepted", "rejected", "superseded"]}},
     "pregunta": {"dir": "preguntas", "required": ["title", "type", "scope", "project", "status"],
-                 "enums": {"status": ["abierta", "respondida", "descartada"]}}
+                 "enums": {"status": ["abierta", "respondida", "descartada"]}},
+    "oferta": {"dir": "ofertas", "required": ["title", "type", "scope", "cliente", "project", "status"]}
   },
-  "relations": {"aplica_a": {"to": ["project", "cliente"]}},
-  "rules": [{"if": {"scope": "transferible"}, "forbid": ["cliente"], "msg": "why it is wrong"}]
+  "relations": {"aplica_a": {"to": ["project", "cliente"]},
+                "superseded_by": {"to": ["decision", "oferta"]},
+                "resuelta_por": {"to": ["decision"]}},
+  "rules": [{"if": {"scope": "transferible"}, "forbid": ["cliente"], "msg": "why it is wrong"},
+            {"if": {"status": ["proposed", "accepted"]}, "require": ["review_by"],
+             "msg": "a live decision needs a review date"}]
 }
 ```
 
 - `types`: each type has a `dir` under the wiki, `required` frontmatter fields and `enums`.
-- `relations`: a frontmatter list (`aplica_a: [acme-api, acme]`) whose values must be slugs of
-  existing pages with a `type` in `to`.
-- `rules`: when the `if` fields match, the `forbid` fields must be absent and the `require`
-  fields present; `msg` is shown with the error.
+- `relations`: a single value or a frontmatter list (`aplica_a: [acme-api, acme]`) whose values
+  must be slugs of existing pages with a `type` in `to`. `superseded_by` is the only replacement
+  edge (old page → its successor); `resuelta_por` links an answered `pregunta` to its `decision`.
+- `rules`: when the `if` fields match (a value, or a list of accepted values), the `forbid` fields
+  must be absent and the `require` fields present; `msg` is shown with the error. `review_by` is
+  required only while a decision is `proposed` or `accepted`, not once it is rejected or superseded.
 
 `memory-boost check --all` (or `check PATH…`) prints one line per error and exits 1. To reject a
 bad page the moment an agent writes it, add a PostToolUse hook: it exits 2 with the exact errors

@@ -206,7 +206,7 @@ def test_shelf_creates_page_then_appends_in_order(home):
     assert res == {"page": "concepts/idea-shelf.md", "line": "- [2026-09-24] (acme-api) second idea"}
     text = (home / "wiki/concepts/idea-shelf.md").read_text(encoding="utf-8")
     assert text.startswith("---\ntitle: idea-shelf\ncreated: 2026-09-24\nupdated: 2026-09-24\n"
-                           "type: concept\n---\n")
+                           "type: concept\nscope: personal\n---\n")
     assert "# Idea shelf" in text
     assert text.endswith("- [2026-09-24] first idea\n- [2026-09-24] (acme-api) second idea\n")
 
@@ -364,7 +364,8 @@ def test_brief_cross_block_toggles(home):
     _result_page(home, "decisions", "propia", project="acme-api", resultado="sin_verificar")
     _schema_with_brief(home, {"acme-api": {"cross": False}})
     text = core.brief("acme-api")["text"]
-    assert CROSS not in text and "### Sin verificar" not in text
+    assert CROSS not in text
+    assert "### Sin verificar\n- [2026-09-01] propia title" in text  # does not depend on cross
     _schema_with_brief(home, {"acme-api": {"cross": True}})
     text = core.brief("acme-api")["text"]
     assert CROSS in text
@@ -387,11 +388,18 @@ def test_brief_cross_shows_own_results_apart(home):
         '- [2026-08-01] propia-mal title — erronea: aprendido propia-mal → memory_page("propia-mal")']
     assert CROSS not in text  # nothing from other projects
     _schema_with_brief(home, {"acme-api": {"cross": False}})
-    assert "lo que ya salió bien o mal" not in core.brief("acme-api")["text"]
+    assert "lo que ya salió bien o mal" in core.brief("acme-api")["text"]  # does not depend on cross
+
+
+def _set_scope(home, project, scope):
+    p = home / "wiki" / "projects" / f"{project}.md"
+    text = "".join(ln for ln in p.read_text().splitlines(keepends=True) if not ln.startswith("scope:"))
+    p.write_text(text.replace("---\ntitle:", f"---\nscope: {scope}\ntitle:", 1))
 
 
 def test_brief_cross_skips_other_clients_and_unlinked_pages(home):
     _schema_with_brief(home, {"acme-api": {"cross": True}})
+    _set_scope(home, "acme-api", "cliente:acme")
     _result_page(home, "ofertas", "oferta-otro", project=None, scope="cliente:otro",
                  extra="cliente: otro\naplica_a: [acme-api]\n")
     _result_page(home, "decisions", "personal-sin-enlace", scope="personal")
@@ -412,3 +420,238 @@ def test_brief_cross_is_deterministic_and_capped(home):
     assert a == b
     block = a.split(CROSS)[1].split("\n\n")[0]
     assert sum(1 for line in block.splitlines() if line.startswith("- [")) == core.BRIEF_CROSS
+    assert f"- (+{15 - core.BRIEF_CROSS} más → memory_recall)" in block
+
+
+# --- balanced brief: blocks without cross, caps, global decisions, resultado suffix ---------
+
+def test_brief_own_results_and_unverified_without_schema(home):
+    _result_page(home, "decisions", "propia-bien", project="acme-api", scope="personal", resultado="acertada")
+    _result_page(home, "decisions", "propia-sv", project="acme-api", scope="personal",
+                 resultado="sin_verificar")
+    _result_page(home, "decisions", "ajena", created="2026-08-01")
+    text = core.brief("acme-api")["text"]
+    assert "### acme-api — lo que ya salió bien o mal\n- [2026-09-01] propia-bien title" in text
+    assert "### Sin verificar\n- [2026-09-01] propia-sv title" in text
+    assert CROSS not in text and "ajena title" not in text
+
+
+def test_brief_decisions_cap_from_schema_with_more_line(home):
+    for i in range(6):
+        _decision(home, f"d{i}", "accepted", created=f"2026-09-0{i + 1}")
+    _schema_with_brief(home, {"acme-api": {"decisions": 2, "budget": 20000}})
+    block = core.brief("acme-api")["text"].split("decisiones vigentes\n")[1].split("\n\n")[0]
+    lines = [ln for ln in block.splitlines() if ln.startswith("- ")]
+    assert lines[:2] == ['- [2026-09-06] d5 title (review_by 2027-01-01) → memory_page("d5")',
+                         '- [2026-09-05] d4 title (review_by 2027-01-01) → memory_page("d4")']
+    assert lines[2] == "- (+4 más → memory_recall)"
+    _schema_with_brief(home, {"acme-api": {"budget": 20000}})
+    block = core.brief("acme-api")["text"].split("decisiones vigentes\n")[1].split("\n\n")[0]
+    assert "(+" not in block  # 6 <= BRIEF_DECISIONS
+
+
+def test_brief_cross_scopes_from_schema(home):
+    _result_page(home, "decisions", "personal-ajena", scope="personal")
+    _result_page(home, "decisions", "cliente-ajena", scope="cliente:otro")
+    _set_scope(home, "acme-api", "personal")
+    _schema_with_brief(home, {"acme-api": {"cross": True}})
+    assert "personal-ajena title" not in core.brief("acme-api")["text"]
+    _schema_with_brief(home, {"acme-api": {"cross": True,
+                                           "cross_scopes": ["transferible", "personal", "cliente:otro"]}})
+    text = core.brief("acme-api")["text"]
+    assert "- [pixel-notes] personal-ajena title — erronea" in text
+    assert "cliente-ajena title" not in text  # a client scope never travels to another project
+    _set_scope(home, "acme-api", "transferible")
+    _result_page(home, "decisions", "cliente-enlazada", scope="cliente:otro", extra="aplica_a: [acme-api]\n")
+    assert "cliente-enlazada title" not in core.brief("acme-api")["text"]
+
+
+def test_brief_index_slice_is_smaller_with_project(home):
+    for i in range(60):
+        _decision(home, f"decision-de-indice-largo-{i:02d}", "rejected")
+    idx = lambda text: text.split("### Index\n")[1].split("\n\n")[0]
+    with_project = idx(core.brief("acme-api")["text"])
+    without = idx(core.brief(None)["text"])
+    assert len(with_project) <= 1200 * 3 // 12 + 60 < len(without)
+
+
+def test_brief_global_decisions_block(home):
+    for i in range(7):
+        _decision(home, f"g{i}", "accepted", created=f"2026-08-0{i + 1}", project="global")
+    _decision(home, "g-rechazada", "rejected", project="global")
+    _decision(home, "local", "accepted")
+    (home / "wiki/decisions/g-cliente.md").write_text(
+        "---\ntitle: g-cliente title\ncreated: 2026-08-09\nscope: cliente:otro\nstatus: accepted\n"
+        "project: global\n---\n# g\n")
+    _set_scope(home, "acme-api", "cliente:acme")
+    _schema_with_brief(home, {"acme-api": {"budget": 20000}})
+    text = core.brief("acme-api")["text"]
+    assert text.index("decisiones vigentes") < text.index("### Decisiones globales")
+    block = text.split("### Decisiones globales\n")[1].split("\n\n")[0]
+    lines = [ln for ln in block.splitlines() if ln.startswith("- ")]
+    assert [ln.split("]")[1].split(" title")[0].strip() for ln in lines[:5]] == ["g6", "g5", "g4", "g3", "g2"]
+    assert lines[5] == "- (+2 más → memory_recall)"
+    assert "g-rechazada" not in block and "g-cliente" not in text  # catalog hides it too
+    assert core.brief("acme-api")["text"] == text
+
+
+def test_brief_current_decision_marks_unverified_result(home):
+    for slug, res in (("dv-ok", "acertada"), ("dv-sv", "sin_verificar"), ("dv-pe", "pendiente"),
+                      ("dv-er", "erronea")):
+        _decision(home, slug, "accepted")
+        p = home / "wiki/decisions" / f"{slug}.md"
+        p.write_text(p.read_text().replace("project: acme-api", f"project: acme-api\nresultado: {res}"))
+    text = core.brief("acme-api")["text"]
+    block = text.split("decisiones vigentes\n")[1].split("\n\n")[0]
+    assert "- [2026-09-01] dv-ok title (review_by" in block
+    assert "- [2026-09-01] dv-sv title [sin_verificar] (review_by" in block
+    assert "- [2026-09-01] dv-pe title [pendiente] (review_by" in block
+    assert "- [2026-09-01] dv-er title [erronea] (review_by" in block
+
+
+# --- client isolation (scope_visible) -----------------------------------------
+
+@pytest.mark.parametrize("caller_scope,visible", [
+    ("cliente:acme", False), ("transferible", False), ("personal", True), (None, True),
+    ("cliente:otro", True)])
+def test_scope_visible_rule(home, caller_scope, visible):
+    if caller_scope:
+        _set_scope(home, "acme-api", caller_scope)
+    assert core.scope_visible("cliente:otro", "acme-api") is visible
+    assert core.scope_visible("transferible", "acme-api") and core.scope_visible("personal", "acme-api")
+    assert core.scope_visible(None, "acme-api")
+    assert core.scope_visible("cliente:otro", None) and core.scope_visible("cliente:otro", "nope")
+
+
+def _client_decision(home, slug, scope="cliente:otro", extra=""):
+    (home / "wiki/decisions" / f"{slug}.md").write_text(
+        f"---\ntitle: {slug} title\ncreated: 2026-09-01\nscope: {scope}\nstatus: accepted\n"
+        f"review_by: 2027-01-01\n{extra}---\n# {slug}\n\nzanahoriasecreta del cliente\n")
+
+
+def test_recall_hides_other_clients_pages(home):
+    _client_decision(home, "secreto-otro")
+    assert core.recall("zanahoriasecreta")  # no caller: visible
+    _set_scope(home, "acme-api", "cliente:acme")
+    assert core.recall("zanahoriasecreta", caller="acme-api") == []
+    _set_scope(home, "pixel-notes", "personal")
+    assert [h["path"] for h in core.recall("zanahoriasecreta", caller="pixel-notes")] == \
+        ["decisions/secreto-otro.md"]
+
+
+def test_old_index_without_scope_is_rebuilt(home):
+    core.refresh_index()
+    conn = sqlite3.connect(core.index_path())
+    conn.executescript("DROP TABLE docs_fts; DROP TABLE docs; DROP TABLE files; "
+                       "CREATE TABLE docs(id INTEGER PRIMARY KEY, ref TEXT UNIQUE, path TEXT, kind TEXT, "
+                       "project TEXT, title TEXT, date TEXT, freshness TEXT, body TEXT); "
+                       "PRAGMA user_version = 1;")
+    conn.close()
+    _client_decision(home, "secreto-otro")
+    _set_scope(home, "acme-api", "transferible")
+    assert core.recall("zanahoriasecreta", caller="acme-api") == []
+    assert core.recall("zanahoriasecreta")
+
+
+def test_catalog_omits_invisible_slugs(home):
+    _client_decision(home, "secreto-otro")
+    _set_scope(home, "legacy-dashboard", "cliente:otro")
+    _set_scope(home, "acme-api", "cliente:acme")
+    text = core.brief("acme-api")["text"]
+    assert "secreto-otro" not in text and "legacy-dashboard" not in text
+    assert "secreto-otro" in core.brief("pixel-notes")["text"]
+
+
+def test_current_decisions_via_aplica_a_respect_client_scope(home):
+    _client_decision(home, "decision-otro", extra="aplica_a: [acme-api]\n")
+    assert "decision-otro title" in core.brief("acme-api")["text"]  # acme-api without scope
+    _set_scope(home, "acme-api", "cliente:acme")
+    assert "decision-otro title" not in core.brief("acme-api")["text"]
+    _set_scope(home, "acme-api", "cliente:otro")
+    assert "decision-otro title" in core.brief("acme-api")["text"]
+
+
+def test_unverified_and_own_results_respect_client_scope(home):
+    _schema_with_brief(home, {"acme-api": {"cross": True}})
+    _result_page(home, "decisions", "sinver-otro", scope="cliente:otro", resultado="sin_verificar",
+                 extra="aplica_a: [acme-api]\n")
+    _result_page(home, "decisions", "propia-otro", project="acme-api", scope="cliente:otro")
+    _set_scope(home, "acme-api", "cliente:acme")
+    text = core.brief("acme-api")["text"]
+    assert "sinver-otro title" not in text and "propia-otro title" not in text
+    _set_scope(home, "acme-api", "personal")
+    text = core.brief("acme-api")["text"]
+    assert "sinver-otro title" in text and "propia-otro title" in text
+
+
+def test_cross_hides_client_pages_from_transferible_project(home):
+    _schema_with_brief(home, {"acme-api": {"cross": True}})
+    _result_page(home, "ofertas", "oferta-otro", project=None, scope="cliente:otro",
+                 extra="cliente: otro\naplica_a: [acme-api]\n")
+    _set_scope(home, "acme-api", "transferible")
+    assert "oferta-otro title" not in core.brief("acme-api")["text"]
+    _set_scope(home, "acme-api", "cliente:otro")
+    assert "oferta-otro title" in core.brief("acme-api")["text"]
+
+
+def test_recall_by_project_returns_its_decision(home):
+    (home / "wiki/decisions/tarifa-hora.md").write_text(
+        "---\ntitle: tarifa hora\nstatus: accepted\nreview_by: 2027-01-01\n"
+        "project: [Autonomo, acme-api]\n---\n# tarifa\n\nCobrar zanahoriatarifa por hora.\n")
+    hits = core.recall("zanahoriatarifa", project="autonomo")
+    assert [h["path"] for h in hits] == ["decisions/tarifa-hora.md"]
+    assert hits[0]["project"] == "autonomo"
+
+
+def test_historic_with_resultado_is_recalled_without_it_is_not(home):
+    for slug, extra in (("con-resultado", "resultado: erronea\n"), ("sin-resultado", "")):
+        (home / "wiki/decisions" / f"{slug}.md").write_text(
+            f"---\ntitle: {slug}\nstatus: rejected\n{extra}---\n# {slug}\n\nzanahoriahistorica.\n")
+    hits = core.recall("zanahoriahistorica")
+    assert [h["path"] for h in hits] == ["decisions/con-resultado.md"]
+    assert hits[0]["freshness"] == "historic"
+    assert len(core.recall("zanahoriahistorica", include_historic=True)) == 2
+
+
+def test_block_list_reads_like_inline_list():
+    inline, _ = core.parse_frontmatter("---\ntitle: x\nproject: [a, b]\ntags: []\n---\nbody\n")
+    block, _ = core.parse_frontmatter(
+        "---\ntitle: x\nproject:\n  - a\n  - \"b\"\ntags: []\n---\nbody\n")
+    assert block == inline
+    assert core._fm_list(block["project"]) == ["a", "b"]
+    empty, _ = core.parse_frontmatter("---\ntitle: x\nproject:\n---\n")
+    assert empty == {"title": "x", "project": ""}
+
+
+# --- writers produce pages valid under a schema with scope required -----------------------
+
+def _scope_required_schema(home):
+    s = {"version": 1,
+         "scope": {"required": True, "pattern": "^(transferible|personal|cliente:[a-z0-9][a-z0-9-]*)$"},
+         "types": {"project": {"dir": "projects", "required": ["title", "created", "type", "scope"]},
+                   "decision": {"dir": "decisions", "required": ["title", "created", "type", "scope"]},
+                   "concept": {"dir": "concepts", "required": ["title", "created", "type", "scope"]},
+                   "context": {"dir": "context", "required": ["title", "type", "scope"]}},
+         "relations": {}, "rules": []}
+    (home / "wiki/_schema.json").write_text(json.dumps(s), encoding="utf-8")
+
+
+def test_save_and_shelf_write_pages_valid_with_required_scope(home):
+    from memory_boost import schema
+    _scope_required_schema(home)
+    wiki = home / "wiki"
+    sch = schema.load_schema(wiki)
+    core.save("brand-new-proj", "first session")
+    page = wiki / "projects/brand-new-proj.md"
+    assert schema.check_page(page, sch, wiki) == []
+    assert "scope: personal" in page.read_text(encoding="utf-8")
+    for target in ("concepts/fresh-shelf", "projects/shelf-proj", "decisions/shelf-dec"):
+        out = core.shelf("an idea: with colon", page=target)
+        assert schema.check_page(wiki / out["page"], sch, wiki) == [], target
+    # an existing page without type/scope gets them added, keeping what it had
+    (wiki / "concepts/old-shelf.md").write_text("---\ntitle: old-shelf\ncreated: 2026-01-01\n---\n# x\n",
+                                                encoding="utf-8")
+    out = core.shelf("otra idea", page="concepts/old-shelf")
+    text = (wiki / out["page"]).read_text(encoding="utf-8")
+    assert schema.check_page(wiki / out["page"], sch, wiki) == []
+    assert "type: concept" in text and "scope: personal" in text and "created: 2026-01-01" in text

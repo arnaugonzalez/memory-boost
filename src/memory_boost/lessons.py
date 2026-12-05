@@ -43,19 +43,23 @@ def all_lessons() -> list[dict]:
                     "learned_on": core.norm_project(meta.get("learned_on", "")),
                     "date": meta.get("updated") or meta.get("created"), "summary": summary,
                     "cue": meta.get("cue", ""), "evidence": meta.get("evidence", ""),
-                    "confidence": meta.get("confidence", "")})
+                    "confidence": meta.get("confidence", ""),
+                    "scope": (meta.get("scope") or "").strip() or None})
     return out
 
 
 def lessons_for(project: str, limit: int = 3) -> list[dict]:
     """Lessons from other projects whose applies_when matches this project's tags,
-    best overlap first."""
+    best overlap first; a lesson scoped to a client the project may not see is skipped."""
     tags = project_tags(project)
     slug = core.norm_project(project)
     if not tags:
         return []
+    caller_scope = core.project_scope(slug)
     scored = []
     for lesson in all_lessons():
+        if not core._scope_ok(lesson["scope"], caller_scope):
+            continue
         overlap = lesson["applies_when"] & tags
         if overlap and lesson["learned_on"] != slug:
             scored.append((len(overlap), lesson["date"] or "", {**lesson, "matched": sorted(overlap)}))

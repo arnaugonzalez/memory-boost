@@ -78,3 +78,17 @@ def test_save_lesson_rejected_by_schema_is_not_left_behind(home):
         lessons.save_lesson("money-as-integer-cents", "t", ["postgres"], "b", scope="")
     assert (wiki / "concepts" / "money-as-integer-cents.md").read_text() == old
     assert lessons.save_lesson("ok", "t", ["postgres"], "b").exists()
+
+
+def test_client_scoped_lesson_does_not_reach_other_clients(home):
+    p = core.wiki_dir() / "concepts" / "retry-jobs-idempotently.md"
+    p.write_text(p.read_text().replace("---\n", "---\nscope: cliente:pixel\n", 1))
+    assert lessons.all_lessons()[1]["scope"] == "cliente:pixel"
+    assert [lesson["name"] for lesson in lessons.lessons_for("acme-api")] == ["retry-jobs-idempotently"]
+    proj = core.wiki_dir() / "projects" / "acme-api.md"
+    proj.write_text(proj.read_text().replace("---\n", "---\nscope: cliente:acme\n", 1))
+    assert lessons.lessons_for("acme-api") == []
+    proj.write_text(proj.read_text().replace("scope: cliente:acme", "scope: transferible"))
+    assert lessons.lessons_for("acme-api") == []
+    proj.write_text(proj.read_text().replace("scope: transferible", "scope: personal"))
+    assert [lesson["name"] for lesson in lessons.lessons_for("acme-api")] == ["retry-jobs-idempotently"]

@@ -117,7 +117,8 @@ def check_paths(paths: list[Path], wiki: Path) -> tuple[list[str], int]:
             files += [f for f in sorted(p.rglob("*.md")) if _checkable(f, wiki)]
         else:
             files.append(p)
-    errors = [e for f in files for e in schema.check_page(f, sch, wiki)]
+    clients = schema.client_index(sch, wiki)  # once per call: every page reuses it
+    errors = [e for f in files for e in schema.check_page(f, sch, wiki, clients)]
     return errors, len(files)
 
 

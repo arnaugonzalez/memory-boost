@@ -31,7 +31,7 @@ DEFAULT_SCHEMA: dict = {
 DATE_FIELDS = ("created", "updated", "review_by")
 COMMON_KEYS = {"title", "created", "updated", "type", "scope", "status", "review_by", "tags",
                "project", "cliente", "superseded_by", "applies_when", "learned_on",
-               "resultado", "aprendizaje", "evidencia", "importe", "moneda"}
+               "resultado", "aprendizaje", "evidencia", "importe", "moneda", "source"}
 
 _KEY_LINE = re.compile(r"^([A-Za-z_][\w-]*):(?:\s|$)")
 _GLUED = re.compile(r"(?<=\S)([A-Za-z_][\w-]*):(?=\s|$)")
@@ -122,8 +122,28 @@ def _breaks_yaml(value: str) -> bool:
     return ": " in value or value.endswith(":") or " #" in value
 
 
-def check_page(path: Path, schema: dict, wiki: Path) -> list[str]:
-    """Errores de la página `path` según `schema`; lista vacía si es válida."""
+def client_index(schema: dict, wiki: Path) -> dict:
+    """Clientes del wiki según las páginas de proyecto: `scopes` = {proyecto: scope} y
+    `names` = slugs que nombran a un cliente (el <slug> de cada `scope: cliente:<slug>` y el
+    slug del proyecto que lo lleva). Se calcula una vez por `check --all` y se pasa a check_page."""
+    pdir = (schema.get("types", {}).get("project") or {}).get("dir") or "projects"
+    scopes: dict[str, str] = {}
+    names: set[str] = set()
+    for p in sorted((Path(wiki) / pdir).glob("*.md")):
+        try:
+            meta, _ = core.parse_frontmatter(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        scope = (meta.get("scope") or "").strip()
+        scopes[p.stem] = scope
+        if scope.startswith("cliente:") and scope[len("cliente:"):]:
+            names |= {scope[len("cliente:"):], p.stem}
+    return {"scopes": scopes, "names": names}
+
+
+def check_page(path: Path, schema: dict, wiki: Path, clients: dict | None = None) -> list[str]:
+    """Errores de la página `path` según `schema`; lista vacía si es válida.
+    `clients`: client_index() ya calculado (si falta, se calcula para esta página)."""
     path, wiki = Path(path), Path(wiki)
     try:
         rel_parts = path.relative_to(wiki).parts
@@ -181,6 +201,7 @@ def check_page(path: Path, schema: dict, wiki: Path) -> list[str]:
 
     meta, _ = core.parse_frontmatter("---\n" + "\n".join(fm) + "\n---\n")
     meta = {k: v for k, v in meta.items() if _KEY_LINE.match(f"{k}: ")}
+    meta.update({k: "" for k in lists})  # block lists are read from `lists`, not twice
 
     def present(field: str) -> bool:
         v = (meta.get(field) or "").strip()
@@ -210,6 +231,10 @@ def check_page(path: Path, schema: dict, wiki: Path) -> list[str]:
     scope = (meta.get("scope") or "").strip()
     if scope and scope_def.get("pattern") and not re.fullmatch(scope_def["pattern"], scope):
         errors.append(err("scope", f"'{scope}' no es válido", scope_def["pattern"]))
+
+    if scope.startswith("cliente:") or scope == "transferible":
+        errors += _client_leaks(scope, meta, lists, clients if clients is not None
+                                else client_index(schema, wiki), err)
 
     for field in DATE_FIELDS:
         v = (meta.get(field) or "").strip()
@@ -259,6 +284,27 @@ def check_page(path: Path, schema: dict, wiki: Path) -> list[str]:
             if not present(field):
                 errors.append(err(field, msg, "campo presente y no vacío"))
 
+    return errors
+
+
+def _client_leaks(scope: str, meta: dict, lists: dict, clients: dict, err) -> list[str]:
+    """(a) una página `cliente:X` con `aplica_a` a un proyecto de otro cliente;
+    (b) una página `transferible` cuyo title o tags nombran a un cliente."""
+    errors = []
+    if scope.startswith("cliente:"):
+        for slug in _list_values(meta.get("aplica_a", "")) + lists.get("aplica_a", []):
+            other = clients["scopes"].get(core.norm_project(slug), "")
+            if other.startswith("cliente:") and other != scope:
+                errors.append(err("aplica_a", f"'{slug}' es del {other} y esta página es de {scope}",
+                                  f"proyectos de {scope}, personales o sin cliente"))
+        return errors
+    tags = {core.norm_project(t) for t in _list_values(meta.get("tags", "")) + lists.get("tags", [])}
+    title = f"-{core.slugify(meta.get('title') or '')}-"
+    for name in sorted(clients["names"]):
+        field = "tags" if name in tags else "title" if f"-{name}-" in title else None
+        if field:
+            errors.append(err(field, f"una página transferible nombra al cliente {name}",
+                              "scope cliente:<slug> o quitar el nombre del cliente"))
     return errors
 
 

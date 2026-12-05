@@ -141,7 +141,8 @@ def memory_drift(project: str | None = None) -> str:
 @mcp.tool()
 def memory_lesson(name: str, title: str, applies_when: list[str], body: str,
                   learned_on: str | None = None, cue: str | None = None,
-                  evidence: str | None = None, confidence: str | None = None) -> str:
+                  evidence: str | None = None, confidence: str | None = None,
+                  scope: str = "transferible") -> str:
     """Record a lesson that should reach other projects: what worked (or failed), the
     tools involved and when it applies. `applies_when` are stack/situation tags
     (e.g. ["fastapi", "celery", "e2e-tests"]); projects whose page lists matching
@@ -150,9 +151,11 @@ def memory_lesson(name: str, title: str, applies_when: list[str], body: str,
     evidence: the observed contrast it rests on (before/after, A vs B, with numbers or the
     moment it diverged); "it looked like good practice" is not evidence. confidence:
     high | medium | low, only with evidence. If nothing observed supports a transferable
-    lesson, do not record one: no lesson is a valid outcome."""
+    lesson, do not record one: no lesson is a valid outcome. scope: transferible (default:
+    travels to every project), personal, or cliente:<slug> (only that client's projects
+    and your personal ones see it)."""
     p = lessons.save_lesson(name, title, applies_when, body, learned_on=learned_on,
-                            cue=cue, evidence=evidence, confidence=confidence)
+                            cue=cue, evidence=evidence, confidence=confidence, scope=scope)
     return f"lesson saved: {p.name} (applies_when: {', '.join(sorted(set(applies_when)))})"
 
 

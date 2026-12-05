@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from memory_boost import core, drift
 
 TODAY = "2026-09-24"
@@ -41,6 +43,19 @@ def test_superseded_without_successor_is_an_orphan(home):
     p = core.wiki_dir() / "decisions" / "float-money.md"
     p.write_text(p.read_text().replace("superseded_by: integer-cents\n", ""))
     assert "decision-superseded-orphan" in kinds(drift.drift_report(today=TODAY))
+
+
+@pytest.mark.parametrize("successor,orphan", [
+    ("superseded_by: [integer-cents, otra]\n", False),
+    ("superseded_by:\n  - integer-cents\n", False),
+    ("superseded_by: []\n", True),
+])
+def test_superseded_by_accepts_a_list(home, successor, orphan):
+    p = core.wiki_dir() / "decisions" / "float-money.md"
+    p.write_text(p.read_text().replace("superseded_by: integer-cents\n", successor))
+    orphans = {f["title"] for f in drift.drift_report(today=TODAY)["findings"]
+               if f["kind"] == "decision-superseded-orphan"}
+    assert ("float-money" in orphans) is orphan
 
 
 def test_explicit_current_status_beats_superseded_wording(home):
