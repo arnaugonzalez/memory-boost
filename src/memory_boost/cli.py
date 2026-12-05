@@ -518,7 +518,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("brief", help="orientation for a project or directory (what the hook injects)")
     s.add_argument("--project", default=None, help="project slug; default: resolve from --cwd")
     s.add_argument("--cwd", default=None, help="directory to resolve the project from (default: .)")
-    s.add_argument("--budget", type=int, default=1200, help="approximate size in characters")
+    s.add_argument("--budget", type=int, default=None,
+                   help="approximate size in characters (default: wiki/_schema.json \"brief\" or 1200)")
     _json_flag(s)
     s.set_defaults(func=cmd_brief)
 
