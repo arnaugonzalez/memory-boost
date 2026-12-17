@@ -143,6 +143,36 @@ def _is_history(stem: str) -> bool:
     return stem.endswith(HISTORY_SUFFIXES)
 
 
+FORCE_AGENT_ENV = "MEMORY_BOOST_FORCE_AGENT"
+_FORCE_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}(/[a-z0-9][a-z0-9_-]{0,39}){0,2}$")
+
+
+def forced_agent() -> str | None:
+    """Tag from MEMORY_BOOST_FORCE_AGENT (e.g. `hermes/vps-auto`), or None. The server owner
+    sets it, so the model cannot choose or drop it. Invalid tag -> ValueError (fail closed)."""
+    raw = (os.environ.get(FORCE_AGENT_ENV) or "").strip()
+    if not raw:
+        return None
+    if not _FORCE_TAG_RE.match(raw):
+        raise ValueError(f"invalid {FORCE_AGENT_ENV}: {raw!r} (e.g. hermes/vps-auto)")
+    return raw
+
+
+def force_slug(agent: str) -> str:
+    """Agent name for paths/log headers: the forced tag with '/' -> '-', else `agent` as is."""
+    tag = forced_agent()
+    return tag.replace("/", "-") if tag else agent
+
+
+def force_text(text: str | None) -> str | None:
+    """Prefix `text` with `[tag] ` when a forced agent is set (idempotent)."""
+    tag = forced_agent()
+    if not tag or text is None:
+        return text
+    mark = f"[{tag}]"
+    return text if text.startswith(mark) else f"{mark} {text}".rstrip()
+
+
 def _today() -> str:
     """UTC date; MEMORY_BOOST_TODAY=YYYY-MM-DD pins it for reproducible reports and tests."""
     return os.environ.get("MEMORY_BOOST_TODAY") or dt.datetime.now(dt.UTC).strftime("%Y-%m-%d")
@@ -1336,6 +1366,7 @@ def save_full(project: str, action: str, detail: str | None = None, result: str 
     first byte is written. The v2 fields are optional: a None field is left out."""
     if not action.strip():
         raise ValueError("action is empty")
+    agent, action = force_slug(agent), force_text(action)
     slug = safe_slug(project, "project")
     safe_slug(agent, "agent")  # the same rule save_event applies, checked before any write
     items = parse_pending(pending)
@@ -1433,6 +1464,7 @@ def shelf(text: str, page: str = "concepts/idea-shelf", project: str | None = No
     idea = _one_line(text)[:SHELF_TEXT_CAP]
     if not idea:
         raise ValueError("idea is empty")
+    idea = force_text(idea)
     today = _today()
     tag = f" ({norm_project(project)})" if project else ""
     line = f"- [{today}]{tag} {idea}"
@@ -1507,6 +1539,7 @@ def save_checkpoint(project: str, session_id: str, task: str, *, agent: str = "a
         raise ValueError(f"invalid status: {status!r} ({'|'.join(CHECKPOINT_STATUSES)})")
     if not task.strip():
         raise ValueError("task is empty")
+    agent, task = forced_agent() or agent, force_text(task)
     path = _ckpt_path(project, session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     prev: dict = {}
@@ -1697,7 +1730,7 @@ def save_question(project: str, title: str, decide: str, opciones: list[str] | N
         meta.append(f"opciones: {_fm_items(opciones)}")
     if postura and postura.strip():
         meta.append(f"postura: {_fm_value(postura)}")
-    return _write_checked(p, _page_text(meta, title, body), sch, wiki, bool(agent), "question")
+    return _write_checked(p, _page_text(meta, title, force_text(body)), sch, wiki, bool(agent), "question")
 
 
 def close_question(slug: str, status: str = "respondida", resuelta_por: str | None = None) -> Path:
@@ -1723,6 +1756,8 @@ def close_question(slug: str, status: str = "respondida", resuelta_por: str | No
     head = [ln for ln in m.group(1).splitlines() if not any(ln.startswith(f"{k}:") for k in sets)]
     head += [f"{k}: {v}" for k, v in sets.items()]
     text = _set_updated("---\n" + "\n".join(head) + "\n---\n" + text[m.end():], _today())
+    if forced_agent():
+        text = text.rstrip("\n") + "\n\n" + force_text(f"cerrada: {status}") + "\n"
     return _write_checked(folder / f"{name}.md", text, sch, wiki, bool(agent), "question")
 
 
@@ -1759,7 +1794,7 @@ def save_offer(project: str, cliente: str, title: str, status: str, importe: flo
     for key, value in (("resultado", resultado), ("evidencia", evidencia), ("aprendizaje", aprendizaje)):
         if value and value.strip():
             meta.append(f"{key}: {_fm_value(value)}")
-    return _write_checked(p, _page_text(meta, title, body if body.strip() else old_body),
+    return _write_checked(p, _page_text(meta, title, force_text(body if body.strip() else old_body)),
                           sch, wiki, bool(agent), "offer")
 
 

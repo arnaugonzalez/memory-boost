@@ -97,6 +97,7 @@ def save_lesson(name: str, title: str, applies_when: list[str], body: str,
         raise ValueError("applies_when is empty: a lesson needs at least one tag to travel")
     if not body.strip():
         raise ValueError("body is empty")
+    body = core.force_text(body.strip())  # MEMORY_BOOST_FORCE_AGENT: server-side authorship tag
     if confidence is not None and confidence not in CONFIDENCE:
         raise ValueError(f"invalid confidence: {confidence!r} ({'|'.join(CONFIDENCE)})")
     if confidence and not (evidence or "").strip():
