@@ -68,22 +68,36 @@ def session_start_payload(event: dict) -> str | None:
     checkpoint of this session is missing, so that is all we inject."""
     cwd = event.get("cwd") or str(Path.cwd())
     sid = event.get("session_id") or None
+    source = event.get("source")
     project = core.resolve_project(cwd)
-    if event.get("source") == "compact":
-        return core.resume_text(project, sid) if project else None
+    # A cwd with no project (~/code) still finds the checkpoint its agent wrote.
+    hit = None if project or not sid else core.find_checkpoint_by_sid(sid)
+    ckpt_project = project or (hit[0] if hit else None)
+    if source == "compact":
+        return core.resume_text(ckpt_project, sid) if ckpt_project else None
+
+    own = core.load_checkpoint(ckpt_project, sid) if ckpt_project and sid else None
+    if own and own.get("status") == "done" and source == "resume":
+        # Reopened with --resume/--continue: the session is alive again, so it is no longer
+        # a «last closure» for others and it gets its own state back.
+        own = core.write_checkpoint(ckpt_project, sid, dict(own, status="active"))
 
     result = core.brief(cwd)
     text = result["text"]
+    # /clear may keep the session id: then this session's own closure is the one wanted.
+    exclude = None if source == "clear" else sid
+    if closures := core.recent_closures(project, exclude_sid=exclude, pane=core.terminal_id()):
+        # First, so the brief's truncation never hides where the last session left off.
+        text = core.format_closures(closures) + "\n\n" + text
     if sid:
         text += (f"\n\ncheckpoint_session={sid} — after each milestone call memory_checkpoint("
                  "project, session_id=this, task, done, next_step, files); it survives compaction "
                  "and parallel sessions can see it.")
-    if project:
-        own = core.load_checkpoint(project, sid) if sid else None
+    if ckpt_project:
         if own and own.get("status") != "done":
-            text += "\n\n" + core.resume_text(project, sid, budget=900)
+            text += "\n\n" + core.resume_text(ckpt_project, sid, budget=900)
         else:
-            others = [c for c in core.list_checkpoints(project) if c["session_id"] != sid]
+            others = [c for c in core.list_checkpoints(ckpt_project) if c["session_id"] != sid]
             if others:
                 text += "\n\nOther active sessions on this project:\n" + "\n".join(
                     core.format_other_sessions(others))

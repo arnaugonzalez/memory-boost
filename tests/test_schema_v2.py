@@ -1,3 +1,4 @@
+import datetime as dt
 import json
 
 import pytest
@@ -179,7 +180,8 @@ def test_brief_shows_open_pending_with_ids_and_drops_closed(home):
 
 def test_brief_marks_stale_pending_and_returns_it_as_json_key(home, monkeypatch):
     core.save_full("acme-api", "two things", pending=[{"text": "deploy", "severity": 3}])
-    monkeypatch.setenv("MEMORY_BOOST_TODAY", "2026-12-31")
+    later = dt.date.today() + dt.timedelta(days=core.PENDING_STALE_DAYS + 5)
+    monkeypatch.setenv("MEMORY_BOOST_TODAY", later.isoformat())
     out = core.brief("acme-api")
     assert "still open?" in out["text"]
     assert [p["id"] for p in out["pending_open"]] == ["acme-api#1"]

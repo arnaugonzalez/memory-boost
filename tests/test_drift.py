@@ -1,3 +1,4 @@
+import datetime as dt
 import json
 
 import pytest
@@ -101,11 +102,12 @@ def test_busy_project_without_decisions(home):
 def test_open_checkpoint_older_than_a_week(home):
     c = core.save_checkpoint("acme-api", "sess-1", "load test", agent="t")
     assert "checkpoint-open" not in kinds(drift.drift_report(today=c["updated"][:10]))
-    late = drift.drift_report(today="2026-12-01")
+    week_later = (dt.date.fromisoformat(c["updated"][:10]) + dt.timedelta(days=10)).isoformat()
+    late = drift.drift_report(today=week_later)
     open_ = [f for f in late["findings"] if f["kind"] == "checkpoint-open"]
     assert len(open_) == 1 and open_[0]["project"] == "acme-api" and "load test" in open_[0]["detail"]
     core.save_checkpoint("acme-api", "sess-1", "load test", status="done")
-    later = drift.drift_report(today="2026-12-01")["findings"]
+    later = drift.drift_report(today=week_later)["findings"]
     assert not [f for f in later if f["kind"] == "checkpoint-open"]
 
 

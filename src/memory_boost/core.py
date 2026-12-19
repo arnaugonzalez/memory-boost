@@ -821,6 +821,64 @@ def _unverified_lines(project: str, pages: list[tuple[str, dict]]) -> list[str]:
     return _capped(lines, BRIEF_UNVERIFIED)
 
 
+# Log entries written by machines (autosave hook, Hermes on the VPS, the VPS pending runner):
+# brief() shows people's sessions first and only counts these, so a busy night on the VPS
+# does not push the last real session out of "latest sessions".
+AUTO_LOG_AGENTS = ("auto", "hermes-vps-auto", "delega-vps-pendientes")
+# Pending items created this recently go first in brief(), ahead of the severity order:
+# a handoff saved as a low-severity item must still be seen by the next session.
+RECENT_PENDING_HOURS = 48
+RECENT_PENDING_ITEMS = 3
+PENDING_LINE_CHARS = 160
+BRIEF_LESSONS = 2
+
+
+def _human_recent(entries: list[dict]) -> tuple[list[dict], str]:
+    """The last CURRENT_LOG_ENTRIES_PER_PROJECT entries not written by a machine, plus a
+    one-line count of the machine entries newer than the oldest one shown. With no human
+    entry at all, falls back to the plain last entries."""
+    human = [i for i, e in enumerate(entries) if e.get("agent") not in AUTO_LOG_AGENTS]
+    if not human:
+        return entries[-CURRENT_LOG_ENTRIES_PER_PROJECT:], ""
+    keep = human[-CURRENT_LOG_ENTRIES_PER_PROJECT:]
+    shown = [entries[i] for i in keep]
+    autos: dict[str, int] = {}
+    for e in entries[keep[0]:]:
+        if e.get("agent") in AUTO_LOG_AGENTS:
+            autos[e["agent"]] = autos.get(e["agent"], 0) + 1
+    note = ("\n- +" + str(sum(autos.values())) + " automáticas ("
+            + ", ".join(f"{k} {v}" for k, v in sorted(autos.items())) + ") — memory_recall"
+            ) if autos else ""
+    return shown, note
+
+
+def _pending_num(p: dict) -> int:
+    """n of «project#n»: the tie-breaker for items saved in the same second."""
+    tail = str(p.get("id", "")).rpartition("#")[2]
+    return int(tail) if tail.isdigit() else 0
+
+
+def _recent_first(pending: list[dict]) -> list[dict]:
+    """Up to RECENT_PENDING_ITEMS items created in the last RECENT_PENDING_HOURS first
+    (newest first), then the rest in their severity order."""
+    now = dt.datetime.now(dt.UTC)
+
+    def age_h(p: dict) -> float:
+        try:
+            ts = dt.datetime.fromisoformat((p.get("created") or "").replace("Z", "+00:00"))
+        except ValueError:
+            return float("inf")
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=dt.UTC)
+        return (now - ts).total_seconds() / 3600
+
+    fresh = sorted((p for p in pending if age_h(p) <= RECENT_PENDING_HOURS),
+                   key=lambda p: (p.get("created") or "", _pending_num(p)), reverse=True
+                   )[:RECENT_PENDING_ITEMS]
+    ids = {p["id"] for p in fresh}
+    return fresh + [p for p in pending if p["id"] not in ids]
+
+
 def brief(cwd_or_project: str | None, budget: int | None = None) -> dict:
     """Cheap, cwd-aware orientation (~budget chars): catalog + the project's
     stable context + its latest log entries. Used by the hook and the MCP tool.
@@ -887,7 +945,7 @@ def brief(cwd_or_project: str | None, budget: int | None = None) -> dict:
                           + truncate("\n".join(unverified), budget * 2 // 12, "memory_recall")
                           + "\nEsto se probó pero no se verificó: no lo trates como hecho; "
                             "si hoy se puede comprobar, propónlo.")
-        recent = [e for e in valid if e["project"] == project][-CURRENT_LOG_ENTRIES_PER_PROJECT:]
+        recent, auto_note = _human_recent([e for e in valid if e["project"] == project])
         if recent:
             lines = []
             for i, e in enumerate(reversed(recent)):
@@ -896,14 +954,15 @@ def brief(cwd_or_project: str | None, budget: int | None = None) -> dict:
                           if not _PENDING_TAG_RE.search(b)
                           and (i == 0 or b.lstrip("- ").lower().startswith(("todo", "pending", "pendiente")))]
             blocks.append(f"### {project} — latest sessions\n"
-                          + truncate("\n".join(lines), budget * 6 // 12, "wiki/log.md"))
+                          + truncate("\n".join(lines), budget * 6 // 12, "wiki/log.md") + auto_note)
         else:
             blocks.append(f"### {project} — latest sessions\n(no log entries yet)")
-        pending_open = open_pending(project)[:BRIEF_PENDING_ITEMS]
+        pending_open = _recent_first(open_pending(project))[:BRIEF_PENDING_ITEMS]
         if pending_open:
             lines = []
             for p in pending_open:
-                line = f"- [{p['id']}|s{p['severity'] or 3}] {_one_line(p['text'] or '')}"
+                text_ = _one_line(p["text"] or "")[:PENDING_LINE_CHARS]
+                line = f"- [{p['id']}|s{p['severity'] or 3}] {text_}"
                 if p.get("owner") and p["owner"] != "user":
                     line += f" (owner: {p['owner']})"
                 if p.get("waiting_on"):
@@ -914,13 +973,14 @@ def brief(cwd_or_project: str | None, budget: int | None = None) -> dict:
                     line += f" — still open? (>{PENDING_STALE_DAYS}d)"
                 lines.append(line)
             blocks.append(f"### {project} — open pending\n"
-                          + truncate("\n".join(lines), budget * 3 // 12, "memory-boost pending")
+                          + truncate("\n".join(lines), budget * 5 // 12, "memory-boost pending")
                           + "\nCite these ids in memory_save(closes=[...]) when done.")
     else:
-        recent = valid[-CURRENT_LOG_ENTRIES_PER_PROJECT:]
+        recent, auto_note = _human_recent(valid)
         if recent:
             blocks.append("### Recent activity (all projects)\n" + "\n".join(
-                f"- [{e['date']}] {e['project_raw']}: {e['action']}" for e in reversed(recent)))
+                f"- [{e['date']}] {e['project_raw']}: {e['action']}" for e in reversed(recent))
+                + auto_note)
         if cwd_or_project:
             blocks.append(f"No project page matches '{Path(cwd_or_project).name}'. "
                           "memory_save(project=...) creates one.")
@@ -930,7 +990,8 @@ def brief(cwd_or_project: str | None, budget: int | None = None) -> dict:
         if lines := drift.for_project(project):
             blocks.append(f"### {project} — drift\n" + "\n".join(lines))
         if found := lessons.lessons_for(project):
-            blocks.append("### Lessons from other projects\n" + "\n".join(lessons.format_lessons(found)))
+            blocks.append("### Lessons from other projects\n" + "\n".join(
+                lessons.format_lessons(found[:BRIEF_LESSONS])))
     from memory_boost import staging
     if n_staged := len(staging.pending_files(w)):
         blocks.append(f"### staging — {n_staged} pendientes (memory-boost staging list)")
@@ -1564,8 +1625,9 @@ def save_checkpoint(project: str, session_id: str, task: str, *, agent: str = "a
         "notes": (notes if notes is not None else prev.get("notes")) or [],
         "plan_ref": plan_ref if plan_ref is not None else prev.get("plan_ref"),
     }
-    if prev.get("auto"):
-        ckpt["auto"] = prev["auto"]
+    for key in ("auto", "pane"):
+        if prev.get(key):
+            ckpt[key] = prev[key]
     return write_checkpoint(project, session_id, ckpt)
 
 
@@ -1610,9 +1672,114 @@ def list_checkpoints(project: str | None = None, include_done: bool = False) -> 
 
 
 def format_other_sessions(others: list[dict]) -> list[str]:
-    return [f"- [{c['agent']} · {c['updated'][:16]}] {c['task']} → next: {c.get('next') or '?'}"
-            + (f" · files: {', '.join(c['files'][:5])}" if c.get("files") else "")
-            for c in others[:6]]
+    """Agent sessions first, one line each (max 6); automatic ones (auto-hook: delega runs,
+    child prompts) only as a count, since their task is a prompt and their next is empty."""
+    agents = [c for c in others if c.get("agent") != AUTO_HOOK_AGENT]
+    autos = len(others) - len(agents)
+    lines = [f"- [{c['agent']} · {c['updated'][:16]}] {_one_line(c['task'])[:200]} → next: "
+             f"{c.get('next') or '?'}"
+             + (f" · files: {', '.join(c['files'][:5])}" if c.get("files") else "")
+             for c in agents[:6]]
+    if autos:
+        lines.append(f"- +{autos} automáticas (auto-hook: runs de delega o hijas; memory-boost board)")
+    return lines
+
+
+# Checkpoints the autosave hook creates on its own (task = first prompt, next empty).
+AUTO_HOOK_AGENT = "auto-hook"
+# A closed checkpoint younger than this is offered to the next session as «Último cierre».
+CLOSURE_HOURS = 48
+CLOSURE_ITEMS = 2
+
+
+def _ckpt_age_hours(ckpt: dict) -> float:
+    try:
+        upd = dt.datetime.strptime(ckpt["updated"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.UTC)
+    except (KeyError, ValueError):
+        return float("inf")
+    return (dt.datetime.now(dt.UTC) - upd).total_seconds() / 3600
+
+
+def find_checkpoint_by_sid(session_id: str | None) -> tuple[str, dict] | None:
+    """(project, checkpoint) of this session in any project: how a session whose cwd
+    resolves to no project (e.g. ~/code) finds the checkpoint its agent wrote."""
+    sid = slugify(session_id or "")
+    root = checkpoints_dir()
+    if not sid or not root.exists():
+        return None
+    hits = sorted(root.glob(f"*/{sid}.json"), key=lambda f: f.stat().st_mtime, reverse=True)
+    for f in hits:
+        try:
+            c = json.loads(f.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        return c.get("project") or f.parent.name, c
+    return None
+
+
+def terminal_id() -> str | None:
+    """The terminal pane this process runs in (herdr or tmux), or None. Hooks inherit it from
+    claude, and it survives /clear: it is what ties a closed session to the next one."""
+    if pane := os.environ.get("HERDR_PANE_ID"):
+        return f"herdr:{pane}"
+    if pane := os.environ.get("TMUX_PANE"):
+        return f"tmux:{pane}"
+    return None
+
+
+SAVE_SESSION_AGENT = "save-session"
+
+
+def recent_closures(project: str | None, exclude_sid: str | None = None,
+                    hours: float = CLOSURE_HOURS, limit: int = CLOSURE_ITEMS,
+                    pane: str | None = None) -> list[dict]:
+    """Checkpoints closed (status=done) by an agent in the last `hours`: what a fresh session
+    (after /clear or in a new terminal) needs to continue. Same terminal pane first, then
+    closures written by /save-session, then newest. project=None (a session started in
+    ~/code) looks at every project but shows other panes' closures only if this pane has
+    none, and then just one. Each result carries `other_pane` when it is not this pane's."""
+    root = checkpoints_dir()
+    dirs = [root / safe_slug(project, "project")] if project else (
+        [d for d in root.iterdir() if d.is_dir()] if root.exists() else [])
+    cutoff = dt.datetime.now().timestamp() - hours * 3600
+    found = []
+    for d in dirs:
+        for f in d.glob("*.json") if d.exists() else ():
+            try:
+                if f.stat().st_mtime < cutoff:  # cheap filter before parsing hundreds of files
+                    continue
+                c = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if (c.get("status") == "done" and c.get("agent") != AUTO_HOOK_AGENT
+                    and c.get("session_id") != exclude_sid and _ckpt_age_hours(c) <= hours):
+                # unknown pane (old checkpoint, or no herdr/tmux) is neither mine nor other
+                c["other_pane"] = bool(pane and c.get("pane")) and c.get("pane") != pane
+                c["_rank"] = 0 if pane and c.get("pane") == pane else (2 if c["other_pane"] else 1)
+                found.append(c)
+    found.sort(key=lambda c: c.get("updated", ""), reverse=True)
+    found.sort(key=lambda c: (c.pop("_rank"), c.get("agent") != SAVE_SESSION_AGENT))
+    if project is None and pane:
+        mine = [c for c in found if c.get("pane") == pane]
+        return mine[:limit] if mine else found[:1]
+    return found[:limit]
+
+
+def format_closures(closures: list[dict]) -> str:
+    lines = ["## Último cierre — sesiones guardadas hace menos de "
+             f"{CLOSURE_HOURS} h (si es tu hilo, sigue desde su Next y lee su handoff)"]
+    for c in closures:
+        age = _ckpt_age_hours(c)
+        where = " · (otra ventana)" if c.get("other_pane") else ""
+        lines.append(f"- [{c.get('project')} · {c['updated'][:16]}Z · hace {age:.0f} h · "
+                     f"{c.get('agent')}{where}] {_one_line(c.get('task') or '')[:240]}")
+        if c.get("next"):
+            lines.append(f"  **Next:** {_one_line(c['next'])[:400]}")
+        if c.get("plan_ref"):
+            lines.append(f"  **Handoff:** {c['plan_ref']}")
+        if c.get("files"):
+            lines.append("  Files: " + ", ".join(c["files"][:5]))
+    return "\n".join(lines)
 
 
 def resume_text(project: str, session_id: str | None = None, budget: int = 1200) -> str:

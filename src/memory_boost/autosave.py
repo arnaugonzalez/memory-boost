@@ -124,6 +124,9 @@ def autosave(event: dict, trigger: str) -> dict | None:
     sid, tpath = event.get("session_id"), event.get("transcript_path")
     cwd = event.get("cwd") or str(Path.cwd())
     project = core.resolve_project(cwd)
+    if not project and sid:  # cwd without a project (~/code): the checkpoint the agent wrote
+        hit = core.find_checkpoint_by_sid(sid)
+        project = hit[0] if hit else None
     if not (sid and tpath and project) or not Path(tpath).is_file():
         return None
     prev = core.load_checkpoint(project, sid) or {}
@@ -174,6 +177,8 @@ def autosave(event: dict, trigger: str) -> dict | None:
             "task": auto["request"] or "(auto checkpoint)", "done": [], "next": "",
             "files": sorted(set(facts["files"])), "notes": [], "plan_ref": None, "auto": auto,
         }
+    if pane := core.terminal_id():
+        ckpt["pane"] = pane
     core.write_checkpoint(project, sid, ckpt)
     if trigger == "session-end" or os.environ.get("MEMORY_BOOST_AUTOSAVE_LOG") == "1":
         core.upsert_session_log(ckpt["project"], sid, _log_bullets(ckpt))
